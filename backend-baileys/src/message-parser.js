@@ -11,7 +11,8 @@ const OTHER_WRAPPERS = [
   'ephemeralMessage',
   'editedMessage',
   'documentWithCaptionMessage',
-  'associatedChildMessage'
+  'associatedChildMessage',
+  'audioStickerMessage'
 ];
 
 export function unwrapMessage(root) {
@@ -44,11 +45,56 @@ export function unwrapMessage(root) {
   return { message: cur, isViewOnce: isVO };
 }
 
+export function extractContextInfo(input) {
+  if (!input || typeof input !== 'object') return null;
+  let cur = input.message || input;
+  const seen = new Set();
+  for (let depth = 0; depth < 6 && cur && typeof cur === 'object' && !seen.has(cur); depth++) {
+    seen.add(cur);
+    if (cur.contextInfo) return cur.contextInfo;
+    const next =
+      cur.extendedTextMessage ||
+      cur.imageMessage ||
+      cur.videoMessage ||
+      cur.audioMessage ||
+      cur.documentMessage ||
+      cur.stickerMessage ||
+      cur.ptvMessage ||
+      VO_WRAPPERS.map((k) => cur[k]?.message).find(Boolean) ||
+      OTHER_WRAPPERS.map((k) => cur[k]?.message).find(Boolean);
+    if (!next || next === cur) break;
+    cur = next;
+  }
+  return null;
+}
+
+export function hasViewOnceWrapper(input) {
+  try {
+    let m = input?.message || input;
+    const seen = new Set();
+    for (let d = 0; d < 8 && m && typeof m === 'object' && !seen.has(m); d++) {
+      seen.add(m);
+      if (VO_WRAPPERS.some((k) => m[k] !== undefined && m[k] !== null)) return true;
+      if (m.ptvMessage && typeof m.ptvMessage === 'object') return true;
+      for (const k of ['imageMessage', 'videoMessage', 'audioMessage', 'documentMessage', 'stickerMessage']) {
+        if (m[k] && typeof m[k] === 'object' && m[k].viewOnce === true) return true;
+      }
+      const next = OTHER_WRAPPERS.map((k) => m[k]?.message).find((v) => v && typeof v === 'object');
+      if (!next) return false;
+      m = next;
+    }
+  } catch {
+    // never throw on malformed payloads
+  }
+  return false;
+}
+
 export function formatPollCreationText(poll) {
   if (!poll || typeof poll !== 'object') return '';
-  const name = String(poll.name || '').trim();
+  const inner = poll.message?.pollCreationMessage || poll;
+  const name = String(inner.name || '').trim();
   const lines = [name ? `📊 Poll: ${name}` : '📊 Poll'];
-  for (const opt of poll.options || []) {
+  for (const opt of inner.options || []) {
     const optName = String(opt?.optionName || '').trim();
     if (optName) lines.push(`• ${optName}`);
   }
@@ -117,10 +163,18 @@ export function extractMessageDetails(msg) {
     assignMedia(msg.audioMessage, 'AUDIO', 'audio', 'audio/ogg; codecs=opus', false);
   } else if (msg.stickerMessage) {
     assignMedia(msg.stickerMessage, 'STICKER', 'sticker', 'image/webp', false);
+  } else if (msg.audioStickerMessage?.message?.stickerMessage) {
+    assignMedia(msg.audioStickerMessage.message.stickerMessage, 'STICKER', 'sticker', 'image/webp', false);
   } else if (msg.documentMessage) {
     assignMedia(msg.documentMessage, 'DOCUMENT', 'document', 'application/octet-stream', true);
   } else {
-    const poll = msg.pollCreationMessage || msg.pollCreationMessageV2 || msg.pollCreationMessageV3;
+    const poll =
+      msg.pollCreationMessage ||
+      msg.pollCreationMessageV2 ||
+      msg.pollCreationMessageV3 ||
+      msg.pollCreationMessageV5 ||
+      msg.pollCreationMessageV6?.message?.pollCreationMessage ||
+      msg.pollCreationMessageV6;
     if (poll) {
       res.msgType = 'POLL';
       res.text = formatPollCreationText(poll);
@@ -143,7 +197,7 @@ export function isViewOnceStub(msg) {
   }
   if (msg.key?.isViewOnce === true && !msg.message) return true;
   const { message, isViewOnce } = unwrapMessage(msg.message);
-  if (isViewOnce) {
+  if (isViewOnce || hasViewOnceWrapper(msg)) {
     if (!message) return true;
     const d = extractMessageDetails(message);
     if (!d.mediaNode || (!d.hasMediaKey && !d.hasURL && !d.hasDirectPath)) {
@@ -160,6 +214,19 @@ export function extractProtocolMessage(rawMsg) {
   if (message?.protocolMessage) return message.protocolMessage;
   if (rawMsg.editedMessage?.message?.protocolMessage) {
     return rawMsg.editedMessage.message.protocolMessage;
+  }
+  return null;
+}
+
+export function extractSecretEncryptedEdit(rawMsg) {
+  const sem = rawMsg?.secretEncryptedMessage || null;
+  if (!sem) return null;
+  const t = sem.secretEncType;
+  if (t === 2 || t === 'MESSAGE_EDIT') {
+    return { kind: 'MESSAGE_EDIT', targetMessageKey: sem.targetMessageKey || null, sem };
+  }
+  if (t === 1 || t === 'EVENT_EDIT') {
+    return { kind: 'EVENT_EDIT', targetMessageKey: sem.targetMessageKey || null, sem };
   }
   return null;
 }

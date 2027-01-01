@@ -16,11 +16,16 @@ import {
   randomId,
   resolveViewOnceDests,
   safeCachePath,
+  shouldLogKeys,
+  stripDevice,
   validateMediaFile
 } from './config.js';
 import {
+  extractContextInfo,
   extractMessageDetails,
   extractProtocolMessage,
+  extractSecretEncryptedEdit,
+  hasViewOnceWrapper,
   isBotReplyText,
   isDownloadable,
   isEditProtocol,
@@ -28,6 +33,7 @@ import {
   isViewOnceStub,
   unwrapMessage
 } from './message-parser.js';
+import { attachViewOnceFanoutHook, createViewOnceResendRequester } from './viewonce-hooks.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -88,8 +94,20 @@ export class BaileysManager {
 
     this.subscribers = new Set();
     this.lidToPn = new Map();
+    if (typeof this.store.getAllLidMappings === 'function') {
+      try {
+        for (const row of this.store.getAllLidMappings()) {
+          if (row?.lid && row?.pn) this.lidToPn.set(stripDevice(row.lid), stripDevice(row.pn));
+        }
+      } catch {
+        // ignore startup cache load errors
+      }
+    }
     this.groupNameCache = new Map();
     this.quotedWatchSeen = new Map();
+    this.voDelivered = new Set();
+    this.viewOnceCache = new Map();
+    this.requestViewOnceResend = createViewOnceResendRequester();
     this.reconnectTimer = null;
     this.shuttingDown = false;
     this.ffmpegAvailable = false;
@@ -299,6 +317,25 @@ export class BaileysManager {
         }
       });
 
+      attachViewOnceFanoutHook(sock, {
+        alreadySeen: (id) => this.voDelivered.has(id) || Boolean(this.store.getMessage(id)),
+        log: (m) => this.logger.info(`[view-once] ${m}`)
+      });
+
+      sock.ev.on('messages.delete', async (deletion) => {
+        try {
+          if (deletion && Array.isArray(deletion.keys)) {
+            for (const key of deletion.keys) {
+              if (key?.id) {
+                await this.processRevoke(key, key.id, Date.now());
+              }
+            }
+          }
+        } catch (err) {
+          this.logger.warn({ err }, 'error memproses messages.delete');
+        }
+      });
+
       sock.ev.on('messages.update', async (updates) => {
         const list = Array.isArray(updates) ? updates : [];
         for (const item of list) {
@@ -337,10 +374,27 @@ export class BaileysManager {
     }
   }
 
+  cacheLidPn(lid, pn) {
+    const cleanLid = stripDevice(lid);
+    const cleanPn = stripDevice(pn);
+    if (!cleanLid.endsWith('@lid') || !cleanPn.endsWith('@s.whatsapp.net')) return;
+    this.lidToPn.set(cleanLid, cleanPn);
+    try {
+      this.store.upsertLidMapping?.(cleanLid, cleanPn);
+    } catch {
+      // ignore persistence errors
+    }
+  }
+
+  getCachedPnForLid(lid) {
+    const cleanLid = stripDevice(lid);
+    return this.lidToPn.get(cleanLid) || this.store.getPnForLid?.(cleanLid) || null;
+  }
+
   recordContacts(contacts = []) {
     for (const c of contacts) {
       if (c?.lid && c?.id && String(c.id).endsWith('@s.whatsapp.net')) {
-        this.lidToPn.set(c.lid, c.id);
+        this.cacheLidPn(c.lid, c.id);
       }
     }
   }
@@ -348,15 +402,75 @@ export class BaileysManager {
   resolveSenderJid(key = {}) {
     const alt = key.participantAlt || key.remoteJidAlt || '';
     if (alt && String(alt).endsWith('@s.whatsapp.net')) {
-      if (key.participant?.endsWith('@lid')) this.lidToPn.set(key.participant, alt);
-      if (key.remoteJid?.endsWith('@lid')) this.lidToPn.set(key.remoteJid, alt);
-      return alt;
+      if (key.participant?.endsWith('@lid')) this.cacheLidPn(key.participant, alt);
+      if (key.remoteJid?.endsWith('@lid')) this.cacheLidPn(key.remoteJid, alt);
+      return stripDevice(alt);
     }
     const raw = key.participant || key.remoteJid || '';
-    if (raw.endsWith('@lid') && this.lidToPn.has(raw)) {
-      return this.lidToPn.get(raw);
+    if (raw.endsWith('@lid')) {
+      const cached = this.getCachedPnForLid(raw);
+      if (cached) return cached;
     }
-    return raw;
+    return stripDevice(raw);
+  }
+
+  async resolveLidToPn(lidJid, groupJid = null) {
+    const clean = stripDevice(lidJid);
+    if (!clean.endsWith('@lid')) return clean;
+    const cached = this.getCachedPnForLid(clean);
+    if (cached) return cached;
+
+    try {
+      const pn = await this.sock?.signalRepository?.lidMapping?.getPNForLID?.(clean);
+      if (pn) {
+        this.cacheLidPn(clean, pn);
+        return stripDevice(pn);
+      }
+    } catch {
+      // ignore
+    }
+    if (typeof this.sock?.getPNForLID === 'function') {
+      try {
+        const pn = await this.sock.getPNForLID(clean);
+        if (pn) {
+          this.cacheLidPn(clean, pn);
+          return stripDevice(pn);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (groupJid && typeof this.sock?.groupMetadata === 'function') {
+      try {
+        const meta = await this.sock.groupMetadata(groupJid);
+        for (const p of meta?.participants || []) {
+          const pId = stripDevice(p.id || '');
+          const pLid = stripDevice(p.lid || '');
+          if (pId === clean || pLid === clean) {
+            const pn = p.phoneNumber || p.pn || (pId.endsWith('@s.whatsapp.net') ? pId : null);
+            if (pn) {
+              this.cacheLidPn(pLid || clean, pn);
+              return stripDevice(pn);
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return clean;
+  }
+
+  shouldLog(...keys) {
+    return shouldLogKeys(this.config, keys, (lid) => this.getCachedPnForLid(lid));
+  }
+
+  rememberVoDelivered(id) {
+    if (!id) return;
+    this.voDelivered.add(id);
+    if (this.voDelivered.size > 1000) {
+      this.voDelivered.delete(this.voDelivered.values().next().value);
+    }
   }
 
   async resolveSourceLabel(chatJid, isGroup, isStatus) {
@@ -520,10 +634,17 @@ export class BaileysManager {
     const isGroup = chatJid.endsWith('@g.us');
     const isStatus = chatJid === 'status@broadcast';
     const isFromMe = Boolean(key.fromMe);
-    const senderJid = isFromMe && this.selfJid ? this.selfJid : this.resolveSenderJid(key);
+    let senderJid = isFromMe && this.selfJid ? this.selfJid : this.resolveSenderJid(key);
+    if (!isFromMe && senderJid.endsWith('@lid')) {
+      senderJid = await this.resolveLidToPn(senderJid, isGroup ? chatJid : null);
+    }
     const senderName = String(msg.pushName || jidUser(senderJid) || 'Unknown').trim();
     const ts = toTimestampMs(msg.messageTimestamp);
     const sourceLabel = await this.resolveSourceLabel(chatJid, isGroup, isStatus);
+
+    if (!this.shouldLog(key, msg.message?.protocolMessage?.key)) {
+      return;
+    }
 
     // 1. Check protocol messages (revoke / edit)
     const pm = extractProtocolMessage(msg.message);
@@ -538,69 +659,130 @@ export class BaileysManager {
       }
     }
 
-    // 2. Check honest ViewOnce unavailable stub reported by WhatsApp server
-    if (isViewOnceStub(msg)) {
-      this.store.upsertMessage({
-        messageId: msgId,
+    // 1b. Check secretEncryptedMessage edit (honest notice when WhatsApp encrypts new edit text)
+    const secretEdit = extractSecretEncryptedEdit(msg.message);
+    if (secretEdit) {
+      const targetId = secretEdit.targetMessageKey?.id || msgId;
+      const saved = this.store.getMessage(targetId);
+      const originalText = saved?.originalText || saved?.text || saved?.caption || '';
+      this.emit('anti_edit', {
+        messageId: targetId,
         chatJid,
-        senderJid,
-        senderName,
-        sourceLabel,
-        messageType: 'VIEW_ONCE',
-        isGroup,
-        isStatus,
-        isViewOnce: true,
-        isFromMe,
-        mediaStatus: 'UNAVAILABLE',
-        failureReason: 'view_once_unavailable',
-        timestamp: ts
+        senderJid: saved?.senderJid || senderJid,
+        senderName: saved?.senderName || senderName,
+        sourceLabel: saved?.sourceLabel || sourceLabel,
+        messageType: saved?.messageType || 'TEXT',
+        originalText,
+        previousText: originalText,
+        currentText: '',
+        editTimestamp: ts,
+        processingStatus: 'ENCRYPTED_UNAVAILABLE',
+        originalFound: Boolean(saved),
+        previousAvailable: Boolean(originalText),
+        isGroup
       });
-
-      this.emit('view_once', {
-        messageId: msgId,
-        chatJid,
-        senderJid,
-        senderName,
-        sourceLabel,
-        messageType: 'VIEW_ONCE',
-        isGroup,
-        isViewOnce: true,
-        mediaAvailable: false,
-        mediaStatus: 'UNAVAILABLE',
-        failureReason: 'view_once_unavailable',
-        timestamp: ts
-      });
-
-      if (this.config.viewOnceEnabled && this.config.viewOnceNotify && !isFromMe) {
-        const dests = resolveViewOnceDests(this.config, chatJid, this.selfJid);
-        const notice = [
-          '[VIEWONCE]',
-          `Dari: ${senderName} (${sourceLabel})`,
-          `ID: ${msgId}`,
-          `Waktu: ${formatWIB(ts)}`,
-          'Status: Media ViewOnce tidak disediakan oleh server WhatsApp untuk perangkat tertaut ini.'
-        ].join('\n');
-        for (const dest of dests) {
-          const target = dest === 'self' ? this.selfJid : dest;
-          if (target) await this.sendText({ chatJid: target, text: notice }).catch(() => {});
+      if (
+        this.config.antiEditEnabled &&
+        this.config.antiEditNotify &&
+        !isFromMe &&
+        ((isGroup && this.config.antiEditGroup) || (!isGroup && this.config.antiEditPrivate))
+      ) {
+        const target = this.config.antiEditTargetJid || this.selfJid;
+        if (target) {
+          const lines = [
+            '[ANTI-EDIT]',
+            `Pengirim: ${saved?.senderName || senderName} (${saved?.sourceLabel || sourceLabel})`,
+            `ID: ${targetId}`,
+            `Waktu: ${formatWIB(ts)}`,
+            `Asli: ${originalText || '(tidak tersedia)'}`,
+            'Sekarang: (teks edit terenkripsi oleh WhatsApp dan tidak dapat dibaca di perangkat tertaut ini)'
+          ];
+          await this.sendText({ chatJid: target, text: lines.join('\n') }).catch(() => {});
         }
       }
       return;
     }
 
+    // 2. Check honest ViewOnce unavailable stub — try standard placeholder resend (PDO) first
+    if (isViewOnceStub(msg)) {
+      if (this.sock && !isFromMe) {
+        this.requestViewOnceResend(this.sock, key, (m) => this.logger.info(`[view-once] ${m}`)).catch(() => {});
+      }
+
+      const publishUnavailable = async () => {
+        if (this.voDelivered.has(msgId)) return;
+        this.store.upsertMessage({
+          messageId: msgId,
+          chatJid,
+          senderJid,
+          senderName,
+          sourceLabel,
+          messageType: 'VIEW_ONCE',
+          isGroup,
+          isStatus,
+          isViewOnce: true,
+          isFromMe,
+          mediaStatus: 'UNAVAILABLE',
+          failureReason: 'view_once_unavailable',
+          timestamp: ts
+        });
+
+        this.emit('view_once', {
+          messageId: msgId,
+          chatJid,
+          senderJid,
+          senderName,
+          sourceLabel,
+          messageType: 'VIEW_ONCE',
+          isGroup,
+          isViewOnce: true,
+          mediaAvailable: false,
+          mediaStatus: 'UNAVAILABLE',
+          failureReason: 'view_once_unavailable',
+          timestamp: ts
+        });
+
+        if (this.config.viewOnceEnabled && this.config.viewOnceNotify && !isFromMe) {
+          const dests = resolveViewOnceDests(this.config, chatJid, this.selfJid);
+          const notice = [
+            '[VIEWONCE]',
+            `Dari: ${senderName} (${sourceLabel})`,
+            `ID: ${msgId}`,
+            `Waktu: ${formatWIB(ts)}`,
+            'Status: Media ViewOnce tidak disediakan oleh server WhatsApp untuk perangkat tertaut ini.'
+          ].join('\n');
+          for (const dest of dests) {
+            const target = dest === 'self' ? this.selfJid : dest;
+            if (target) await this.sendText({ chatJid: target, text: notice }).catch(() => {});
+          }
+        }
+      };
+
+      // Allow brief window for a legitimate PDO placeholder resend response before marking unavailable
+      if (!isFromMe && this.sock && (typeof this.sock.requestPlaceholderResend === 'function' || typeof this.sock.sendPeerDataOperationMessage === 'function')) {
+        const timer = setTimeout(() => { publishUnavailable().catch(() => {}); }, 12000);
+        timer.unref?.();
+      } else {
+        await publishUnavailable();
+      }
+      return;
+    }
+
     if (!msg.message) return;
+    this.rememberVoDelivered(msgId);
 
     const { message: unwrapped, isViewOnce: wrappedVO } = unwrapMessage(msg.message);
     if (!unwrapped) return;
 
     const details = extractMessageDetails(unwrapped);
-    const isVO = wrappedVO || details.mediaViewOnce || Boolean(key.isViewOnce);
-    const quotedId = details.ctxInfo?.stanzaId || '';
-    const quotedParticipant = details.ctxInfo?.participant || '';
+    const isVO = wrappedVO || details.mediaViewOnce || hasViewOnceWrapper(msg) || Boolean(key.isViewOnce);
+    const deepCtx = details.ctxInfo || extractContextInfo(msg.message);
+    const quotedId = deepCtx?.stanzaId || '';
+    const quotedParticipant = deepCtx?.participant || '';
     let quotedText = '';
 
-    if (details.ctxInfo?.quotedMessage) {
-      const qUnwrapped = unwrapMessage(details.ctxInfo.quotedMessage);
+    if (deepCtx?.quotedMessage) {
+      const qUnwrapped = unwrapMessage(deepCtx.quotedMessage);
       const qDetails = extractMessageDetails(qUnwrapped.message);
       quotedText = qDetails.text || qDetails.caption || '';
     }
@@ -669,11 +851,27 @@ export class BaileysManager {
       });
     }
 
+    // Keep an in-memory quick index of recently saved ViewOnce media (max 50)
+    if (isVO && mediaStatus === 'SAVED' && mediaId) {
+      this.viewOnceCache.set(msgId, {
+        mediaId,
+        path: mediaPath,
+        mimeType: details.mimeType,
+        sizeBytes,
+        caption: details.caption,
+        at: Date.now()
+      });
+      while (this.viewOnceCache.size > 50) {
+        this.viewOnceCache.delete(this.viewOnceCache.keys().next().value);
+      }
+    }
+
     // 3. Passive quoted-media watcher (skips self-DM so owner replies in chats/groups still work)
     const isSelfDm = Boolean(this.selfJid && isSameUserJid(chatJid, this.selfJid));
     if (
       !isSelfDm &&
-      details.ctxInfo?.quotedMessage &&
+      this.config.peekWatchQuoted &&
+      deepCtx?.quotedMessage &&
       quotedId &&
       this.config.viewOnceEnabled &&
       this.config.viewOnceSaveMedia
@@ -682,7 +880,7 @@ export class BaileysManager {
         chatJid,
         quotedId,
         quotedParticipant,
-        quotedMessage: details.ctxInfo.quotedMessage,
+        quotedMessage: deepCtx.quotedMessage,
         sourceLabel,
         ts
       });
@@ -970,8 +1168,9 @@ export class BaileysManager {
   async downloadAndCacheMedia(msg, details) {
     const mod = await this.loadBaileys();
     const downloadMediaMessage = mod.downloadMediaMessage;
-    if (typeof downloadMediaMessage !== 'function') {
-      throw new Error('downloadMediaMessage tidak tersedia pada modul Baileys');
+    const downloadContentFromMessage = mod.downloadContentFromMessage;
+    if (typeof downloadMediaMessage !== 'function' && typeof downloadContentFromMessage !== 'function') {
+      throw new Error('fungsi unduh media tidak tersedia pada modul Baileys');
     }
 
     const mediaId = randomId(12);
@@ -982,17 +1181,36 @@ export class BaileysManager {
     let lastErr = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
-        const buffer = await downloadMediaMessage(
-          msg,
-          'buffer',
-          {},
-          {
-            logger: this.logger,
-            reuploadRequest: this.sock?.updateMediaMessage
+        let buffer = null;
+
+        // Strategy 1: direct stream download (low memory, fast)
+        if (typeof downloadContentFromMessage === 'function' && details.mediaNode && details.baileysMediaType) {
+          try {
+            const stream = await downloadContentFromMessage(details.mediaNode, details.baileysMediaType);
+            const chunks = [];
+            for await (const chunk of stream) chunks.push(chunk);
+            const joined = Buffer.concat(chunks);
+            if (joined.length > 0) buffer = joined;
+          } catch (streamErr) {
+            lastErr = streamErr;
           }
-        );
+        }
+
+        // Strategy 2: fallback to downloadMediaMessage with reuploadRequest
+        if (!buffer && typeof downloadMediaMessage === 'function') {
+          buffer = await downloadMediaMessage(
+            msg,
+            'buffer',
+            {},
+            {
+              logger: this.logger,
+              reuploadRequest: this.sock?.updateMediaMessage
+            }
+          );
+        }
+
         if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
-          throw new Error('buffer media kosong (0 bytes)');
+          throw lastErr || new Error('buffer media kosong (0 bytes)');
         }
         fs.writeFileSync(tmpPath, buffer);
         fs.renameSync(tmpPath, targetPath);

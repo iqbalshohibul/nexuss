@@ -7,23 +7,30 @@ import path from 'node:path';
 import {
   DEFAULT_BOT_CONFIG,
   isSafeMediaId,
+  jidType,
   normalizeCompanionProfile,
   normalizeConfig,
   resolveViewOnceDests,
   safeCachePath,
+  shouldLogKeys,
+  stripDevice,
   validateMediaFile
 } from '../src/config.js';
 import {
   PROTOCOL_TYPE_MESSAGE_EDIT,
   PROTOCOL_TYPE_REVOKE,
+  extractContextInfo,
   extractMessageDetails,
   extractProtocolMessage,
+  extractSecretEncryptedEdit,
+  hasViewOnceWrapper,
   isDownloadable,
   isEditProtocol,
   isRevokeProtocol,
   isViewOnceStub,
   unwrapMessage
 } from '../src/message-parser.js';
+import { attachViewOnceFanoutHook, createViewOnceResendRequester, VIEW_ONCE_STUB_TEXT } from '../src/viewonce-hooks.js';
 import { NexusCacheStore } from '../src/store.js';
 import { createNexusServer } from '../src/server.js';
 
@@ -465,5 +472,125 @@ describe('HTTP API server', () => {
 
     const badMedia = await fetch(`${baseUrl}/api/v1/media/..%2Fsecret`, { headers });
     assert.equal(badMedia.status, 404);
+  });
+});
+
+describe('Al-Jinbot ported legitimate helpers', () => {
+  it('stripDevice, jidType, and shouldLogKeys handle modes and LID aliases', () => {
+    assert.equal(stripDevice('628123:12@s.whatsapp.net'), '628123@s.whatsapp.net');
+    assert.equal(stripDevice('999888:3@lid'), '999888@lid');
+    assert.equal(jidType('999888@lid'), 'lid');
+    assert.equal(jidType('628123@s.whatsapp.net'), 'pn');
+    assert.equal(jidType('123@g.us'), 'group');
+    assert.equal(jidType('123@newsletter'), 'newsletter');
+
+    const key = { remoteJid: '999888:2@lid' };
+    const lidMap = (lid) => (lid === '999888@lid' ? '628123@s.whatsapp.net' : null);
+
+    assert.equal(shouldLogKeys({ loggingMode: 'on' }, [key], lidMap), true);
+    assert.equal(shouldLogKeys({ loggingMode: 'off' }, [key], lidMap), false);
+    assert.equal(
+      shouldLogKeys({ loggingMode: 'only', loggingOnly: ['628123@s.whatsapp.net'] }, [key], lidMap),
+      true
+    );
+    assert.equal(
+      shouldLogKeys({ loggingMode: 'only', loggingOnly: ['628999@s.whatsapp.net'] }, [key], lidMap),
+      false
+    );
+  });
+
+  it('persists LID-to-PN mappings in SQLite store', () => {
+    const env = makeTempEnv();
+    try {
+      env.store.upsertLidMapping('111222@lid', '628123456789@s.whatsapp.net');
+      assert.equal(env.store.getPnForLid('111222@lid'), '628123456789@s.whatsapp.net');
+      assert.equal(env.store.getLidForPn('628123456789@s.whatsapp.net'), '111222@lid');
+      assert.equal(env.store.getAllLidMappings().length, 1);
+    } finally {
+      env.store.close();
+      fs.rmSync(env.dir, { recursive: true, force: true });
+    }
+  });
+
+  it('parses poll V5/V6, audioStickerMessage, nested contextInfo, and secretEncryptedMessage edits', () => {
+    const pollV6 = extractMessageDetails({
+      pollCreationMessageV6: {
+        message: {
+          pollCreationMessage: {
+            name: 'Pilih warna',
+            options: [{ optionName: 'Biru' }, { optionName: 'Hijau' }]
+          }
+        }
+      }
+    });
+    assert.equal(pollV6.msgType, 'POLL');
+    assert.match(pollV6.text, /Pilih warna/);
+    assert.match(pollV6.text, /Biru/);
+
+    const sticker = extractMessageDetails({
+      audioStickerMessage: {
+        message: {
+          stickerMessage: { mimetype: 'image/webp', url: 'https://example.invalid/s.webp' }
+        }
+      }
+    });
+    assert.equal(sticker.msgType, 'STICKER');
+    assert.equal(isDownloadable(sticker), true);
+
+    assert.equal(hasViewOnceWrapper({ imageMessage: { viewOnce: true } }), true);
+    assert.equal(hasViewOnceWrapper({ conversation: 'halo' }), false);
+
+    const ctx = extractContextInfo({
+      ephemeralMessage: {
+        message: {
+          extendedTextMessage: {
+            text: 'balas',
+            contextInfo: { stanzaId: 'Q123', participant: '6281@s.whatsapp.net' }
+          }
+        }
+      }
+    });
+    assert.equal(ctx?.stanzaId, 'Q123');
+
+    const semEdit = extractSecretEncryptedEdit({
+      secretEncryptedMessage: {
+        secretEncType: 2,
+        targetMessageKey: { id: 'ORIG-1' }
+      }
+    });
+    assert.equal(semEdit?.kind, 'MESSAGE_EDIT');
+    assert.equal(semEdit?.targetMessageKey?.id, 'ORIG-1');
+  });
+
+  it('attachViewOnceFanoutHook emits honest stub when no real message arrived', async () => {
+    const wsHandlers = new Map();
+    const emitted = [];
+    const sock = {
+      ws: { on: (ev, fn) => wsHandlers.set(ev, fn) },
+      ev: { emit: (ev, data) => emitted.push({ ev, data }) }
+    };
+    attachViewOnceFanoutHook(sock, { alreadySeen: () => false, delayMs: 20 });
+    wsHandlers.get('CB:message')({
+      attrs: { id: 'VO-STUB-1', from: '6281@s.whatsapp.net', type: 'view_once' }
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(emitted.length, 1);
+    assert.equal(emitted[0].ev, 'messages.upsert');
+    assert.deepEqual(emitted[0].data.messages[0].messageStubParameters, [VIEW_ONCE_STUB_TEXT]);
+  });
+
+  it('createViewOnceResendRequester sends PDO resend once per message ID', async () => {
+    const calls = [];
+    const sock = {
+      requestPlaceholderResend: async (k) => {
+        calls.push(k);
+      }
+    };
+    const requestResend = createViewOnceResendRequester();
+    const ok1 = await requestResend(sock, { remoteJid: '6281@s.whatsapp.net', id: 'M-PDO-1' });
+    const ok2 = await requestResend(sock, { remoteJid: '6281@s.whatsapp.net', id: 'M-PDO-1' });
+    assert.equal(ok1, true);
+    assert.equal(ok2, false);
+    assert.equal(calls.length, 1);
   });
 });

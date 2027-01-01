@@ -88,6 +88,13 @@ export class NexusCacheStore {
         config_json TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS lid_mappings (
+        lid TEXT PRIMARY KEY,
+        pn TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_lid_pn ON lid_mappings(pn);
     `);
   }
 
@@ -97,6 +104,35 @@ export class NexusCacheStore {
     } catch {
       // ignore close errors
     }
+  }
+
+  upsertLidMapping(lid, pn) {
+    const cleanLid = String(lid || '').trim();
+    const cleanPn = String(pn || '').trim();
+    if (!cleanLid.endsWith('@lid') || !cleanPn.endsWith('@s.whatsapp.net')) return;
+    this.db
+      .prepare(
+        `INSERT INTO lid_mappings (lid, pn, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(lid) DO UPDATE SET pn = excluded.pn, updated_at = excluded.updated_at`
+      )
+      .run(cleanLid, cleanPn, Date.now());
+  }
+
+  getPnForLid(lid) {
+    if (!lid) return null;
+    const row = this.db.prepare('SELECT pn FROM lid_mappings WHERE lid = ? LIMIT 1').get(String(lid).trim());
+    return row?.pn || null;
+  }
+
+  getLidForPn(pn) {
+    if (!pn) return null;
+    const row = this.db.prepare('SELECT lid FROM lid_mappings WHERE pn = ? ORDER BY updated_at DESC LIMIT 1').get(String(pn).trim());
+    return row?.lid || null;
+  }
+
+  getAllLidMappings() {
+    return this.db.prepare('SELECT lid, pn FROM lid_mappings').all();
   }
 
   saveConfig(cfg) {

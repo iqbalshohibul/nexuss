@@ -23,10 +23,13 @@ export const DEFAULT_BOT_CONFIG = Object.freeze({
   antiEditTargetJid: '',
   viewOnceEnabled: true,
   autoPeekViewOnce: true,
+  peekWatchQuoted: true,
   viewOnceNotify: true,
   viewOnceSaveMedia: true,
   viewOnceMaxSizeMb: 20,
   viewOnceTargetJid: '',
+  loggingMode: 'on',
+  loggingOnly: [],
   stickerEnabled: true,
   autoSticker: false,
   downloaderEnabled: true,
@@ -57,6 +60,12 @@ export function normalizeConfig(input = {}) {
   merged.antiDeleteTargetJid = String(merged.antiDeleteTargetJid || '').trim();
   merged.antiEditTargetJid = String(merged.antiEditTargetJid || '').trim();
   merged.viewOnceTargetJid = String(merged.viewOnceTargetJid || '').trim();
+  merged.peekWatchQuoted = merged.peekWatchQuoted !== false;
+  const lm = String(merged.loggingMode || 'on').trim().toLowerCase();
+  merged.loggingMode = lm === 'off' || lm === 'only' ? lm : 'on';
+  merged.loggingOnly = Array.isArray(merged.loggingOnly)
+    ? [...new Set(merged.loggingOnly.map((v) => stripDevice(String(v || '').trim())).filter(Boolean))]
+    : [];
   return merged;
 }
 
@@ -171,4 +180,62 @@ export function makeRevisionDedupeKey(messageId, revisionNumber, currentText) {
     .createHash('sha256')
     .update(`${messageId}|${revisionNumber}|${currentText}`)
     .digest('hex');
+}
+
+export function stripDevice(jid = '') {
+  const s = String(jid || '').trim();
+  const atIdx = s.indexOf('@');
+  if (atIdx === -1) return s;
+  const userPart = s.slice(0, atIdx);
+  const serverPart = s.slice(atIdx);
+  const colonIdx = userPart.indexOf(':');
+  return colonIdx !== -1 ? `${userPart.slice(0, colonIdx)}${serverPart}` : s;
+}
+
+export function jidType(jid = '') {
+  const s = String(jid || '');
+  if (s.endsWith('@lid')) return 'lid';
+  if (s.endsWith('@s.whatsapp.net')) return 'pn';
+  if (s.endsWith('@g.us')) return 'group';
+  if (s.endsWith('@newsletter')) return 'newsletter';
+  if (s.endsWith('@broadcast')) return 'broadcast';
+  return 'unknown';
+}
+
+const LOG_KEY_FIELDS = [
+  'remoteJid',
+  'remoteJidAlt',
+  'participant',
+  'participantAlt',
+  'participantPn',
+  'participantLid',
+  'senderPn',
+  'senderLid'
+];
+
+export function shouldLogKeys(cfg, keys = [], getPnForLid = () => null) {
+  const mode = String(cfg?.loggingMode || 'on').toLowerCase();
+  if (mode === 'off') return false;
+  if (mode !== 'only') return true;
+  const allow = Array.isArray(cfg?.loggingOnly)
+    ? cfg.loggingOnly.map((v) => stripDevice(v)).filter(Boolean)
+    : [];
+  if (allow.length === 0) return false;
+  const allowSet = new Set(allow);
+  return keys.some((k) =>
+    LOG_KEY_FIELDS.some((field) => {
+      const raw = k?.[field];
+      if (!raw) return false;
+      const id = stripDevice(raw);
+      if (allowSet.has(id)) return true;
+      if (id.endsWith('@lid')) {
+        const pn = getPnForLid(id);
+        if (pn) {
+          const normPn = stripDevice(String(pn).includes('@') ? pn : `${pn}@s.whatsapp.net`);
+          if (allowSet.has(normPn)) return true;
+        }
+      }
+      return false;
+    })
+  );
 }
