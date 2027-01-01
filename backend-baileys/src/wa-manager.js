@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import pino from 'pino';
 import {
   DEFAULT_BOT_CONFIG,
   MAX_ANTI_DELETE_SIZE,
@@ -41,6 +40,25 @@ const execFileAsync = promisify(execFile);
 
 const QUOTED_WATCH_DEDUPE_MS = 10 * 60 * 1000;
 const RECONNECT_DELAY_MS = 4000;
+const MAX_RAW_MESSAGE_CACHE = 1200;
+const MAX_RETRY_COUNTER_CACHE = 1000;
+
+export function createRetryCounterCache(maxEntries = MAX_RETRY_COUNTER_CACHE) {
+  const map = new Map();
+  return {
+    get: (key) => map.get(key),
+    set: (key, value) => {
+      if (key == null) return false;
+      map.set(key, value);
+      if (map.size > maxEntries) {
+        map.delete(map.keys().next().value);
+      }
+      return true;
+    },
+    del: (key) => map.delete(key),
+    flushAll: () => map.clear()
+  };
+}
 
 function toTimestampMs(val) {
   if (typeof val === 'number' && Number.isFinite(val)) {
@@ -66,6 +84,23 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function createFallbackLogger(level = 'warn') {
+  const noop = () => {};
+  const logger = {
+    level,
+    trace: noop,
+    debug: noop,
+    info: (...args) => {
+      if (level === 'info' || level === 'debug' || level === 'trace') console.info(...args);
+    },
+    warn: (...args) => console.warn(...args),
+    error: (...args) => console.error(...args),
+    fatal: (...args) => console.error(...args),
+    child: () => logger
+  };
+  return logger;
+}
+
 export class BaileysManager {
   constructor({
     store,
@@ -73,6 +108,7 @@ export class BaileysManager {
     tempDir,
     cacheDir,
     baileysLoader = () => import('@whiskeysockets/baileys'),
+    loggerLoader = () => import('pino'),
     logger = null
   }) {
     this.store = store;
@@ -80,7 +116,9 @@ export class BaileysManager {
     this.tempDir = tempDir;
     this.cacheDir = cacheDir || path.join(tempDir, 'cache');
     this.baileysLoader = baileysLoader;
-    this.logger = logger || pino({ level: process.env.LOG_LEVEL || 'warn' });
+    this.loggerLoader = loggerLoader;
+    this.customLoggerProvided = Boolean(logger);
+    this.logger = logger || createFallbackLogger(process.env.LOG_LEVEL || 'warn');
 
     fs.mkdirSync(this.authDir, { recursive: true });
     fs.mkdirSync(this.tempDir, { recursive: true });
@@ -109,6 +147,10 @@ export class BaileysManager {
     this.quotedWatchSeen = new Map();
     this.voDelivered = new Set();
     this.viewOnceCache = new Map();
+    this.rawMessageCache = new Map();
+    this.msgRetryCounterCache = createRetryCounterCache();
+    this.pdoRequestedIds = new Set();
+    this.viewOncePromises = new Map();
     this.requestViewOnceResend = createViewOnceResendRequester();
     this.reconnectTimer = null;
     this.shuttingDown = false;
@@ -116,7 +158,23 @@ export class BaileysManager {
     this.connectingPromise = null;
   }
 
+  async ensureLogger() {
+    if (this.customLoggerProvided || this.pinoLoaded) return this.logger;
+    this.pinoLoaded = true;
+    try {
+      const mod = await this.loggerLoader();
+      const pinoFn = mod?.default || mod;
+      if (typeof pinoFn === 'function') {
+        this.logger = pinoFn({ level: process.env.LOG_LEVEL || 'warn' });
+      }
+    } catch {
+      // keep fallback logger when pino is absent (e.g. zero-deps test environment)
+    }
+    return this.logger;
+  }
+
   async init() {
+    await this.ensureLogger();
     this.ffmpegAvailable = await this.detectFfmpeg();
     if (this.hasSavedSession()) {
       await this.connect().catch((err) => {
@@ -217,6 +275,7 @@ export class BaileysManager {
     if (this.connectingPromise) return this.connectingPromise;
 
     this.connectingPromise = (async () => {
+      await this.ensureLogger();
       const mod = await this.loadBaileys();
       const makeWASocket = mod.default || mod.makeWASocket;
       const { useMultiFileAuthState, fetchLatestBaileysVersion, DisconnectReason } = mod;
@@ -257,12 +316,10 @@ export class BaileysManager {
         markOnlineOnConnect: false,
         syncFullHistory: Boolean(this.config.syncHistoryOnConnect),
         shouldSyncHistoryMessage: (m) => m?.syncType !== 2,
-        getMessage: async (key) => {
-          if (!key?.id) return undefined;
-          const saved = this.store.getMessage(key.id);
-          if (!saved?.text) return undefined;
-          return { conversation: saved.text };
-        }
+        msgRetryCounterCache: this.msgRetryCounterCache,
+        maxMsgRetryCount: 5,
+        retryRequestDelayMs: 350,
+        getMessage: (key) => this.resolveGetMessage(key)
       });
 
       this.sock = sock;
@@ -318,6 +375,29 @@ export class BaileysManager {
 
       sock.ev.on('messages.upsert', async (event) => {
         const list = Array.isArray(event?.messages) ? event.messages : [];
+        // Eagerly cache raw messages (for getMessage/Signal retries) and start ViewOnce downloads before serial batch processing
+        for (const msg of list) {
+          const msgId = msg?.key?.id;
+          if (msgId && msg?.message) {
+            this.rememberRawMessage(msgId, msg.message);
+            if (
+              (hasViewOnceWrapper(msg) || Boolean(msg.key?.isViewOnce)) &&
+              !isViewOnceStub(msg) &&
+              this.config.viewOnceEnabled &&
+              this.config.viewOnceSaveMedia &&
+              !this.viewOncePromises.has(msgId) &&
+              this.shouldLog(msg.key, msg.message?.protocolMessage?.key)
+            ) {
+              const { message: unwrapped } = unwrapMessage(msg.message);
+              const details = extractMessageDetails(unwrapped);
+              const maxAllowed = Number(this.config.viewOnceMaxSizeMb || 20) * 1024 * 1024;
+              if (hasDecryptableMedia(details) && !(details.sizeBytes > maxAllowed)) {
+                const p = this.downloadAndCacheMedia(msg, details).catch((err) => ({ __err: err }));
+                this.viewOncePromises.set(msgId, p);
+              }
+            }
+          }
+        }
         for (const msg of list) {
           try {
             await this.handleIncomingMessage(msg, event?.type || 'notify');
@@ -483,6 +563,32 @@ export class BaileysManager {
     }
   }
 
+  rememberPdoRequested(id) {
+    if (!id) return;
+    this.pdoRequestedIds.add(id);
+    if (this.pdoRequestedIds.size > 500) {
+      this.pdoRequestedIds.delete(this.pdoRequestedIds.values().next().value);
+    }
+  }
+
+  rememberRawMessage(msgId, message) {
+    if (!msgId || !message || typeof message !== 'object') return;
+    this.rawMessageCache.set(msgId, message);
+    if (this.rawMessageCache.size > MAX_RAW_MESSAGE_CACHE) {
+      this.rawMessageCache.delete(this.rawMessageCache.keys().next().value);
+    }
+  }
+
+  async resolveGetMessage(key) {
+    const id = key?.id;
+    if (!id) return undefined;
+    const raw = this.rawMessageCache.get(id);
+    if (raw) return raw;
+    const saved = this.store.getMessage(id);
+    if (!saved?.text) return undefined;
+    return { conversation: saved.text };
+  }
+
   async resolveSourceLabel(chatJid, isGroup, isStatus) {
     if (isStatus) return 'Status';
     if (!isGroup) return 'Private Chat';
@@ -640,6 +746,9 @@ export class BaileysManager {
     if (!msg?.key?.id) return;
     const key = msg.key;
     const msgId = key.id;
+    if (msg.message) {
+      this.rememberRawMessage(msgId, msg.message);
+    }
     const chatJid = key.remoteJid || '';
     const isGroup = chatJid.endsWith('@g.us');
     const isStatus = chatJid === 'status@broadcast';
@@ -715,6 +824,9 @@ export class BaileysManager {
 
     // 2. Check honest ViewOnce unavailable stub — try standard placeholder resend (PDO) first
     if (isViewOnceStub(msg)) {
+      const stubUnwrapped = msg.message ? unwrapMessage(msg.message) : null;
+      const stubDetails = stubUnwrapped?.message ? extractMessageDetails(stubUnwrapped.message) : null;
+
       // Persist an immediate placeholder row so .peek and fan-out dedupe know this stanza exists during the PDO wait.
       if (!this.store.getMessage(msgId)) {
         this.store.upsertMessage({
@@ -723,7 +835,7 @@ export class BaileysManager {
           senderJid,
           senderName,
           sourceLabel,
-          messageType: 'VIEW_ONCE',
+          messageType: stubDetails?.msgType && stubDetails.msgType !== 'TEXT' ? stubDetails.msgType : 'VIEW_ONCE',
           isGroup,
           isStatus,
           isViewOnce: true,
@@ -735,24 +847,59 @@ export class BaileysManager {
       }
 
       if (this.sock && !isFromMe) {
-        this.requestViewOnceResend(this.sock, key, (m) => this.logger.info(`[view-once] ${m}`)).catch(() => {});
+        this.requestViewOnceResend(this.sock, key, (m) => this.logger.info(`[view-once] ${m}`))
+          .then((ok) => {
+            if (ok) this.rememberPdoRequested(msgId);
+          })
+          .catch(() => {});
       }
 
       const publishUnavailable = async () => {
         if (this.voDelivered.has(msgId)) return;
+        const existingSaved = this.store.getMessage(msgId);
+        if (existingSaved?.mediaStatus === 'SAVED' && existingSaved?.mediaId) return;
+
+        let mediaId = '';
+        let mediaPath = '';
+        let sizeBytes = 0;
+        let mimeType = stubDetails?.mimeType || '';
+        let mediaStatus = 'UNAVAILABLE';
+        let failureReason = 'view_once_unavailable';
+
+        if (stubDetails?.hasThumbnail && stubDetails.jpegThumbnail) {
+          try {
+            const thumbSaved = this.cacheMediaBuffer(stubDetails.jpegThumbnail, 'image/jpeg', 'viewonce_thumb.jpg');
+            mediaId = thumbSaved.mediaId;
+            mediaPath = thumbSaved.path;
+            sizeBytes = thumbSaved.sizeBytes;
+            mimeType = 'image/jpeg';
+            mediaStatus = 'PREVIEW_THUMBNAIL';
+            failureReason = 'PREVIEW_THUMBNAIL';
+          } catch {
+            // keep UNAVAILABLE if thumbnail write fails
+          }
+        }
+
+        const resolvedType =
+          stubDetails?.msgType && stubDetails.msgType !== 'TEXT' ? stubDetails.msgType : 'VIEW_ONCE';
+
         this.store.upsertMessage({
           messageId: msgId,
           chatJid,
           senderJid,
           senderName,
           sourceLabel,
-          messageType: 'VIEW_ONCE',
+          messageType: resolvedType,
           isGroup,
           isStatus,
           isViewOnce: true,
           isFromMe,
-          mediaStatus: 'UNAVAILABLE',
-          failureReason: 'view_once_unavailable',
+          mediaId,
+          mediaPath,
+          mimeType,
+          sizeBytes,
+          mediaStatus,
+          failureReason,
           timestamp: ts
         });
 
@@ -762,27 +909,53 @@ export class BaileysManager {
           senderJid,
           senderName,
           sourceLabel,
-          messageType: 'VIEW_ONCE',
+          messageType: resolvedType,
           isGroup,
+          isStatus,
           isViewOnce: true,
+          isFromMe,
+          alreadyForwarded: false,
+          mediaId,
+          mimeType,
+          sizeBytes,
           mediaAvailable: false,
-          mediaStatus: 'UNAVAILABLE',
-          failureReason: 'view_once_unavailable',
+          mediaStatus,
+          failureReason,
           timestamp: ts
         });
 
         if (this.config.viewOnceEnabled && this.config.viewOnceNotify && !isFromMe) {
           const dests = resolveViewOnceDests(this.config, chatJid, this.selfJid);
+          const statusLine =
+            mediaStatus === 'PREVIEW_THUMBNAIL'
+              ? 'Status: Media penuh ViewOnce tidak tersedia di perangkat tertaut; hanya thumbnail pratinjau resolusi rendah yang tersedia.'
+              : 'Status: Media ViewOnce tidak disediakan oleh server WhatsApp untuk perangkat tertaut ini.';
           const notice = [
             '[VIEWONCE]',
             `Dari: ${senderName} (${sourceLabel})`,
             `ID: ${msgId}`,
             `Waktu: ${formatWIB(ts)}`,
-            'Status: Media ViewOnce tidak disediakan oleh server WhatsApp untuk perangkat tertaut ini.'
+            statusLine
           ].join('\n');
           for (const dest of dests) {
             const target = dest === 'self' ? this.selfJid : dest;
-            if (target) await this.sendText({ chatJid: target, text: notice }).catch(() => {});
+            if (!target) continue;
+            if (mediaStatus === 'PREVIEW_THUMBNAIL' && mediaPath) {
+              try {
+                const buf = fs.readFileSync(mediaPath);
+                await this.sendMedia({
+                  chatJid: target,
+                  mimeType: 'image/jpeg',
+                  base64: buf.toString('base64'),
+                  caption: notice,
+                  fileName: 'viewonce_preview.jpg'
+                });
+                continue;
+              } catch {
+                // fallback to text notice
+              }
+            }
+            await this.sendText({ chatJid: target, text: notice }).catch(() => {});
           }
         }
       };
@@ -869,6 +1042,11 @@ export class BaileysManager {
       ((isVO && this.config.viewOnceEnabled && this.config.viewOnceSaveMedia) ||
         (!isVO && this.config.antiDeleteEnabled && this.config.antiDeleteSaveMedia));
 
+    const eagerPromise = this.viewOncePromises.get(msgId);
+    if (eagerPromise) {
+      this.viewOncePromises.delete(msgId);
+    }
+
     if (shouldCacheMedia && !skipEcho) {
       const maxAllowed = isVO
         ? Number(this.config.viewOnceMaxSizeMb || 20) * 1024 * 1024
@@ -879,7 +1057,9 @@ export class BaileysManager {
         failureReason = `ukuran ${details.sizeBytes} byte melebihi batas ${maxAllowed} byte`;
       } else {
         try {
-          const saved = await this.downloadAndCacheMedia(msg, details);
+          const eagerResult = eagerPromise ? await eagerPromise : null;
+          if (eagerResult?.__err) throw eagerResult.__err;
+          const saved = eagerResult || (await this.downloadAndCacheMedia(msg, details));
           mediaId = saved.mediaId;
           mediaPath = saved.path;
           sizeBytes = saved.sizeBytes;
@@ -1034,6 +1214,7 @@ export class BaileysManager {
           this.logger.info(`[view-once] on-demand ${m}`)
         );
         if (sentPdo) {
+          this.rememberPdoRequested(quotedId);
           pdoStatus = 'PDO resend diminta, namun HP utama tidak mengembalikan media (ViewOnce kemungkinan sudah dibuka/kedaluwarsa).';
           for (let i = 0; i < 12; i++) {
             await sleep(450);
@@ -1076,29 +1257,21 @@ export class BaileysManager {
       quotedReason = `Kutipan ViewOnce tidak menyertakan mediaKey/payload (url=${Boolean(qDetails.hasURL)}, directPath=${Boolean(qDetails.hasDirectPath)}, mediaKey=${Boolean(qDetails.hasMediaKey)}, thumb=${qDetails.jpegThumbnail?.length || 0}B).`;
     }
 
-    // 4. Emit view_once event if detected
+    // 4. Auto-forward if enabled, then emit view_once event with accurate alreadyForwarded flag
     if (isVO && !skipEcho) {
-      this.emit('view_once', {
-        messageId: msgId,
-        chatJid,
-        senderJid,
-        senderName,
-        sourceLabel,
-        messageType: details.msgType,
-        caption: details.caption,
-        isGroup,
-        isViewOnce: true,
-        mediaId,
-        mimeType: details.mimeType,
-        fileName: details.fileName,
-        sizeBytes,
-        mediaAvailable: mediaStatus === 'SAVED',
-        mediaStatus,
-        failureReason,
-        timestamp: ts
-      });
+      let forwarded = false;
+      const isFreshAppend = upsertType === 'append' && Date.now() - ts < 5 * 60 * 1000;
+      const wasPdoRequested = this.pdoRequestedIds.has(msgId);
+      if (wasPdoRequested) {
+        this.pdoRequestedIds.delete(msgId);
+      }
+      const shouldAutoForward =
+        this.config.viewOnceEnabled &&
+        this.config.autoPeekViewOnce &&
+        !isFromMe &&
+        (upsertType === 'notify' || wasPdoRequested || isFreshAppend);
 
-      if (this.config.viewOnceEnabled && this.config.autoPeekViewOnce && !isFromMe && upsertType === 'notify') {
+      if (shouldAutoForward) {
         const dests = resolveViewOnceDests(this.config, chatJid, this.selfJid);
         const header = [
           '[VIEWONCE]',
@@ -1114,14 +1287,19 @@ export class BaileysManager {
           const target = dest === 'self' ? this.selfJid : dest;
           if (!target) continue;
           if (mediaStatus === 'SAVED' && mediaPath) {
-            const buf = fs.readFileSync(mediaPath);
-            await this.sendMedia({
-              chatJid: target,
-              mimeType: details.mimeType,
-              base64: buf.toString('base64'),
-              caption: header,
-              fileName: details.fileName || `viewonce${extFromMime(details.mimeType)}`
-            }).catch(() => {});
+            try {
+              const buf = fs.readFileSync(mediaPath);
+              await this.sendMedia({
+                chatJid: target,
+                mimeType: details.mimeType,
+                base64: buf.toString('base64'),
+                caption: header,
+                fileName: details.fileName || `viewonce${extFromMime(details.mimeType)}`
+              });
+              forwarded = true;
+            } catch {
+              // keep forwarded false unless at least one send succeeded
+            }
           } else if (this.config.viewOnceNotify) {
             await this.sendText({
               chatJid: target,
@@ -1129,6 +1307,33 @@ export class BaileysManager {
             }).catch(() => {});
           }
         }
+      }
+
+      this.emit('view_once', {
+        messageId: msgId,
+        chatJid,
+        senderJid,
+        senderName,
+        sourceLabel,
+        messageType: details.msgType,
+        caption: details.caption,
+        isGroup,
+        isStatus,
+        isViewOnce: true,
+        isFromMe,
+        alreadyForwarded: forwarded,
+        mediaId,
+        mimeType: details.mimeType,
+        fileName: details.fileName,
+        sizeBytes,
+        mediaAvailable: mediaStatus === 'SAVED',
+        mediaStatus,
+        failureReason,
+        timestamp: ts
+      });
+
+      if (!isCommand) {
+        return;
       }
     }
 
@@ -1150,7 +1355,7 @@ export class BaileysManager {
         quotedText,
         isGroup,
         isStatus,
-        isViewOnce: isVO,
+        isViewOnce: false,
         isFromMe,
         mediaId,
         mimeType: details.mimeType,

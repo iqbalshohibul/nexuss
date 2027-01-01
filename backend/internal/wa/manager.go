@@ -1466,6 +1466,7 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 		return
 	}
 	wasRequestedVO := false
+	origResendVO := ""
 	// Mark PDO resend resolved if this matches a pending ViewOnce unavailable request
 	if v.Info.ID != "" {
 		m.resolvePendingVO(v.Info.ID)
@@ -1478,6 +1479,7 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 		log.Printf("INFO: Unavailable PDO resend arrived (reqID=%s, origID=%s, msgID=%s, chat=%s)", v.UnavailableRequestID, origVO, v.Info.ID, v.Info.Chat)
 		m.resolvePendingVO(v.UnavailableRequestID)
 		if origVO != "" {
+			origResendVO = origVO
 			m.resolvePendingVO(origVO)
 			m.consumeRequestedVO(origVO)
 		}
@@ -1600,7 +1602,7 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 			v.IsViewOnce, v.IsViewOnceV2, v.IsViewOnceV2Extension, unwrappedVO, rawUnwrappedVO, details.mediaViewOnce,
 			details.hasURL, details.hasDirectPath, details.hasMediaKey, details.sizeBytes)
 		if cfg.ViewOnceEnabled {
-			go m.handleViewOnce(cfg, v, details, senderName, sourceLabel, isStatus, now)
+			go m.handleViewOnce(cfg, v, details, senderName, sourceLabel, isStatus, now, origResendVO)
 			return
 		}
 	}
@@ -2212,7 +2214,11 @@ func (m *Manager) handleUndecryptableMessage(v *events.UndecryptableMessage) {
 		}
 		reqCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		reqMsg := m.client.BuildUnavailableMessageRequest(v.Info.Chat, v.Info.Sender, v.Info.ID)
+		senderJID := v.Info.Sender
+		if senderJID.IsEmpty() {
+			senderJID = v.Info.Chat
+		}
+		reqMsg := m.client.BuildUnavailableMessageRequest(v.Info.Chat, senderJID, v.Info.ID)
 		resp, err := m.client.SendPeerMessage(reqCtx, reqMsg)
 		if err != nil {
 			log.Printf("WARN: PDO BuildUnavailableMessageRequest SendPeerMessage failed (id=%s): %v", v.Info.ID, err)
@@ -2303,7 +2309,7 @@ func (m *Manager) handleUndecryptableMessage(v *events.UndecryptableMessage) {
 	})
 }
 
-func (m *Manager) handleViewOnce(cfg BotConfig, v *events.Message, details extractedMedia, senderName, sourceLabel string, isStatus bool, now int64) {
+func (m *Manager) handleViewOnce(cfg BotConfig, v *events.Message, details extractedMedia, senderName, sourceLabel string, isStatus bool, now int64, origAliasID ...string) {
 	maxBytes := int64(cfg.ViewOnceMaxSizeMb) * 1024 * 1024
 	if maxBytes <= 0 {
 		maxBytes = 20 * 1024 * 1024
@@ -2437,6 +2443,33 @@ func (m *Manager) handleViewOnce(cfg BotConfig, v *events.Message, details extra
 		ReceivedAt:      receivedAt,
 		Timestamp:       now,
 	})
+	if len(origAliasID) > 0 && origAliasID[0] != "" && origAliasID[0] != v.Info.ID && mediaID != "" {
+		m.putCachedMessage(cachedMessage{
+			MessageID:       origAliasID[0],
+			ChatJID:         v.Info.Chat.String(),
+			SenderJID:       v.Info.Sender.String(),
+			SenderName:      senderName,
+			SourceLabel:     sourceLabel,
+			MessageType:     details.msgType,
+			Text:            details.text,
+			Caption:         details.caption,
+			OriginalText:    details.text,
+			OriginalCaption: details.caption,
+			IsGroup:         v.Info.IsGroup,
+			IsStatus:        isStatus,
+			IsViewOnce:      true,
+			IsFromMe:        v.Info.IsFromMe,
+			MediaID:         mediaID,
+			MediaPath:       mediaPath,
+			MimeType:        details.mimeType,
+			FileName:        details.fileName,
+			SizeBytes:       mediaSize,
+			MediaStatus:     mediaStatus,
+			FailureReason:   failureReason,
+			ReceivedAt:      receivedAt,
+			Timestamp:       now,
+		})
+	}
 	log.Printf("[PEEK] Metadata stored (id=%s, vo=true, status=%s)", v.Info.ID, mediaStatus)
 
 	m.broadcast(OutgoingEvent{

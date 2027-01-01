@@ -98,7 +98,7 @@ class AppContainer(app: Application) {
                 val cmdTrigger = if (rawCmdText.startsWith(currentSettings.prefix)) {
                     rawCmdText.removePrefix(currentSettings.prefix).trim().split(Regex("\\s+"), limit = 2).firstOrNull().orEmpty().lowercase()
                 } else ""
-                val isMediaCmd = cmdTrigger in setOf("s", "stiker", "sticker", "stickers", "scrop", "circle", "meme", "toimg", "tovideo", "tovid", "ttp", "attp", "peek")
+                val isMediaCmd = cmdTrigger in setOf("s", "stiker", "sticker", "stickers", "scrop", "circle", "meme", "toimg", "tovideo", "tovid", "ttp", "attp", "peek", "vv", "viewonce")
                 val mediaTypes = setOf("IMAGE", "VIDEO", "AUDIO", "STICKER")
                 val isMediaJob = event.type == "view_once" ||
                     event.messageType in mediaTypes ||

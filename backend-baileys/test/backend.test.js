@@ -690,3 +690,175 @@ describe('sound-sticker and history-sync helpers', () => {
     assert.equal(hasDecryptableMedia(withKey), true);
   });
 });
+
+import { BaileysManager, createRetryCounterCache } from '../src/wa-manager.js';
+
+describe('BaileysManager ViewOnce & retry cache', () => {
+  let env;
+  let manager;
+
+  beforeEach(() => {
+    env = makeTempEnv();
+    manager = new BaileysManager({
+      store: env.store,
+      authDir: path.join(env.dir, 'auth'),
+      tempDir: path.join(env.dir, 'tmp'),
+      cacheDir: env.cacheDir
+    });
+    manager.selfJid = '628999999999@s.whatsapp.net';
+    manager.connected = true;
+  });
+
+  afterEach(async () => {
+    await manager.shutdown();
+    env.store.close();
+    fs.rmSync(env.dir, { recursive: true, force: true });
+  });
+
+  it('createRetryCounterCache enforces bounded eviction and resolveGetMessage returns raw message before store fallback', async () => {
+    const retryCache = createRetryCounterCache(2);
+    retryCache.set('k1', 1);
+    retryCache.set('k2', 2);
+    retryCache.set('k3', 3);
+    assert.equal(retryCache.get('k1'), undefined);
+    assert.equal(retryCache.get('k3'), 3);
+    retryCache.del('k3');
+    assert.equal(retryCache.get('k3'), undefined);
+    retryCache.flushAll();
+    assert.equal(retryCache.get('k2'), undefined);
+
+    const rawMsg = { imageMessage: { url: 'https://mmg.whatsapp.net/1', mimetype: 'image/jpeg' } };
+    manager.rememberRawMessage('RAW-1', rawMsg);
+    assert.deepEqual(await manager.resolveGetMessage({ id: 'RAW-1' }), rawMsg);
+
+    env.store.upsertMessage({
+      messageId: 'TXT-1',
+      chatJid: '6281@s.whatsapp.net',
+      messageType: 'TEXT',
+      text: 'halo dunia',
+      timestamp: Date.now()
+    });
+    assert.deepEqual(await manager.resolveGetMessage({ id: 'TXT-1' }), { conversation: 'halo dunia' });
+    assert.equal(await manager.resolveGetMessage({ id: 'UNKNOWN' }), undefined);
+  });
+
+  it('auto-forwards ViewOnce once with alreadyForwarded=true and suppresses trailing duplicate message event', async () => {
+    const events = [];
+    const sentMediaCalls = [];
+    manager.subscribe((ev) => events.push(ev));
+    manager.downloadAndCacheMedia = async () => manager.cacheMediaBuffer(Buffer.from('vo-image-bytes'), 'image/jpeg', 'vo.jpg');
+    manager.sendMedia = async (args) => {
+      sentMediaCalls.push(args);
+      return { ok: true, bytes: 14 };
+    };
+
+    await manager.handleIncomingMessage(
+      {
+        key: { remoteJid: '628123@s.whatsapp.net', id: 'VO-LIVE-1', fromMe: false },
+        messageTimestamp: Math.floor(Date.now() / 1000),
+        pushName: 'Iqbal',
+        message: {
+          viewOnceMessageV2: {
+            message: {
+              imageMessage: {
+                mimetype: 'image/jpeg',
+                caption: 'rahasia',
+                url: 'https://example.invalid/vo',
+                mediaKey: Buffer.from([1, 2, 3, 4]),
+                fileLength: 14
+              }
+            }
+          }
+        }
+      },
+      'notify'
+    );
+
+    assert.equal(sentMediaCalls.length, 1);
+    const voEvents = events.filter((e) => e.type === 'view_once');
+    const msgEvents = events.filter((e) => e.type === 'message');
+    assert.equal(voEvents.length, 1);
+    assert.equal(voEvents[0].alreadyForwarded, true);
+    assert.equal(voEvents[0].mediaStatus, 'SAVED');
+    assert.equal(msgEvents.length, 0);
+  });
+
+  it('auto-forwards PDO-requested ViewOnce even when resend arrives with upsertType=append', async () => {
+    const events = [];
+    const sentMediaCalls = [];
+    manager.subscribe((ev) => events.push(ev));
+    manager.downloadAndCacheMedia = async () => manager.cacheMediaBuffer(Buffer.from('vo-pdo-bytes'), 'image/jpeg', 'vo.jpg');
+    manager.sendMedia = async (args) => {
+      sentMediaCalls.push(args);
+      return { ok: true, bytes: 12 };
+    };
+
+    manager.rememberPdoRequested('VO-PDO-APPEND');
+    await manager.handleIncomingMessage(
+      {
+        key: { remoteJid: '628123@s.whatsapp.net', id: 'VO-PDO-APPEND', fromMe: false },
+        // Old timestamp (> 5 min ago) to verify explicit pdoRequestedIds match drives auto-forward
+        messageTimestamp: Math.floor((Date.now() - 20 * 60 * 1000) / 1000),
+        pushName: 'Iqbal',
+        message: {
+          viewOnceMessageV2: {
+            message: {
+              imageMessage: {
+                mimetype: 'image/jpeg',
+                url: 'https://example.invalid/vo2',
+                mediaKey: Buffer.from([5, 6, 7, 8]),
+                fileLength: 12
+              }
+            }
+          }
+        }
+      },
+      'append'
+    );
+
+    assert.equal(sentMediaCalls.length, 1);
+    const voEvents = events.filter((e) => e.type === 'view_once');
+    assert.equal(voEvents.length, 1);
+    assert.equal(voEvents[0].alreadyForwarded, true);
+  });
+
+  it('caches jpegThumbnail as PREVIEW_THUMBNAIL when ViewOnce stub has no decryptable media', async () => {
+    const events = [];
+    const sentMediaCalls = [];
+    manager.subscribe((ev) => events.push(ev));
+    manager.sendMedia = async (args) => {
+      sentMediaCalls.push(args);
+      return { ok: true, bytes: 4 };
+    };
+    const thumbBytes = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+
+    await manager.handleIncomingMessage(
+      {
+        key: { remoteJid: '628123@s.whatsapp.net', id: 'VO-STUB-THUMB', fromMe: false, isViewOnce: true },
+        messageTimestamp: Math.floor(Date.now() / 1000),
+        pushName: 'Iqbal',
+        message: {
+          viewOnceMessageV2: {
+            message: {
+              imageMessage: {
+                mimetype: 'image/jpeg',
+                jpegThumbnail: thumbBytes
+              }
+            }
+          }
+        }
+      },
+      'notify'
+    );
+
+    const voEvents = events.filter((e) => e.type === 'view_once');
+    assert.equal(voEvents.length, 1);
+    assert.equal(voEvents[0].mediaStatus, 'PREVIEW_THUMBNAIL');
+    assert.equal(voEvents[0].failureReason, 'PREVIEW_THUMBNAIL');
+    assert.equal(voEvents[0].mediaAvailable, false);
+    assert.equal(voEvents[0].alreadyForwarded, false);
+    assert.ok(voEvents[0].mediaId);
+    assert.equal(sentMediaCalls.length, 1);
+  });
+});
+
