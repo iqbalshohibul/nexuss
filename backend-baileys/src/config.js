@@ -28,6 +28,7 @@ export const DEFAULT_BOT_CONFIG = Object.freeze({
   viewOnceSaveMedia: true,
   viewOnceMaxSizeMb: 20,
   viewOnceTargetJid: '',
+  syncHistoryOnConnect: true,
   loggingMode: 'on',
   loggingOnly: [],
   stickerEnabled: true,
@@ -60,6 +61,7 @@ export function normalizeConfig(input = {}) {
   merged.antiDeleteTargetJid = String(merged.antiDeleteTargetJid || '').trim();
   merged.antiEditTargetJid = String(merged.antiEditTargetJid || '').trim();
   merged.viewOnceTargetJid = String(merged.viewOnceTargetJid || '').trim();
+  merged.syncHistoryOnConnect = merged.syncHistoryOnConnect !== false;
   merged.peekWatchQuoted = merged.peekWatchQuoted !== false;
   const lm = String(merged.loggingMode || 'on').trim().toLowerCase();
   merged.loggingMode = lm === 'off' || lm === 'only' ? lm : 'on';

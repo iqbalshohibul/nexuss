@@ -34,6 +34,7 @@ import {
   unwrapMessage
 } from './message-parser.js';
 import { attachViewOnceFanoutHook, createViewOnceResendRequester } from './viewonce-hooks.js';
+import { sendSoundStickerWithBaileys } from './sound-sticker.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -253,7 +254,8 @@ export class BaileysManager {
         browser,
         printQRInTerminal: false,
         markOnlineOnConnect: false,
-        syncFullHistory: false,
+        syncFullHistory: Boolean(this.config.syncHistoryOnConnect),
+        shouldSyncHistoryMessage: (m) => m?.syncType !== 2,
         getMessage: async (key) => {
           if (!key?.id) return undefined;
           const saved = this.store.getMessage(key.id);
@@ -274,6 +276,13 @@ export class BaileysManager {
 
       sock.ev.on('contacts.upsert', (contacts) => this.recordContacts(contacts));
       sock.ev.on('contacts.update', (contacts) => this.recordContacts(contacts));
+      sock.ev.on('messaging-history.set', async ({ messages, contacts }) => {
+        try {
+          await this.handleHistorySync({ messages, contacts });
+        } catch (err) {
+          this.logger.warn({ err }, 'error memproses history sync');
+        }
+      });
 
       sock.ev.on('connection.update', (update) => {
         const { connection, lastDisconnect, qr } = update;
@@ -785,6 +794,29 @@ export class BaileysManager {
       const qUnwrapped = unwrapMessage(deepCtx.quotedMessage);
       const qDetails = extractMessageDetails(qUnwrapped.message);
       quotedText = qDetails.text || qDetails.caption || '';
+      // Backfill pre-bot quoted messages so Anti-Delete/Anti-Edit/.peek can inspect them
+      if (quotedId && !this.store.getMessage(quotedId) && (quotedText || qDetails.msgType !== 'TEXT')) {
+        const qSender = quotedParticipant ? stripDevice(quotedParticipant) : '';
+        this.store.upsertMessage({
+          messageId: quotedId,
+          chatJid,
+          senderJid: qSender ? this.getCachedPnForLid(qSender) || qSender : '',
+          senderName: jidUser(qSender || chatJid) || 'Unknown',
+          sourceLabel,
+          messageType: qDetails.msgType,
+          text: qDetails.text,
+          caption: qDetails.caption,
+          originalText: qDetails.text,
+          originalCaption: qDetails.caption,
+          isGroup,
+          isStatus,
+          isViewOnce: qUnwrapped.isViewOnce || qDetails.mediaViewOnce,
+          mimeType: qDetails.mimeType,
+          fileName: qDetails.fileName,
+          mediaStatus: 'METADATA_ONLY',
+          timestamp: ts
+        });
+      }
     }
 
     const skipEcho = isFromMe && isBotReplyText(details.text || details.caption);
@@ -1278,13 +1310,76 @@ export class BaileysManager {
     return { ok: true };
   }
 
+  async handleHistorySync({ messages = [], contacts = [] } = {}) {
+    if (Array.isArray(contacts) && contacts.length > 0) {
+      this.recordContacts(contacts);
+    }
+    if (!Array.isArray(messages) || messages.length === 0) return { indexed: 0 };
+    if (String(this.config.loggingMode || 'on').toLowerCase() === 'off') return { indexed: 0 };
+
+    let indexed = 0;
+    for (const msg of messages) {
+      try {
+        const key = msg?.key;
+        if (!key?.id || !key?.remoteJid || !msg?.message) continue;
+        if (!this.shouldLog(key)) continue;
+
+        const { message: unwrapped, isViewOnce: wrappedVO } = unwrapMessage(msg.message);
+        if (!unwrapped) continue;
+        const details = extractMessageDetails(unwrapped);
+        if (!details.text && !details.caption && !details.mediaNode) continue;
+
+        const chatJid = key.remoteJid;
+        const isGroup = chatJid.endsWith('@g.us');
+        const isStatus = chatJid === 'status@broadcast';
+        const isFromMe = Boolean(key.fromMe);
+        const senderJid = isFromMe && this.selfJid ? this.selfJid : this.resolveSenderJid(key);
+        const senderName = String(msg.pushName || jidUser(senderJid) || 'Unknown').trim();
+        const ts = toTimestampMs(msg.messageTimestamp);
+        const isVO = wrappedVO || details.mediaViewOnce || hasViewOnceWrapper(msg) || Boolean(key.isViewOnce);
+
+        this.store.upsertMessage({
+          messageId: key.id,
+          chatJid,
+          senderJid,
+          senderName,
+          sourceLabel: isStatus ? 'Status' : isGroup ? chatJid : 'Private Chat',
+          messageType: details.msgType,
+          text: details.text,
+          caption: details.caption,
+          originalText: details.text,
+          originalCaption: details.caption,
+          isGroup,
+          isStatus,
+          isViewOnce: isVO,
+          isFromMe,
+          mimeType: details.mimeType,
+          fileName: details.fileName,
+          sizeBytes: details.sizeBytes || 0,
+          mediaStatus: 'METADATA_ONLY',
+          timestamp: ts
+        });
+        indexed++;
+      } catch {
+        // continue indexing remaining history entries
+      }
+    }
+    if (indexed > 0) {
+      this.logger.info(`[history-sync] indexed ${indexed} pre-existing messages/statuses`);
+      this.emit('history_sync', { indexed });
+    }
+    return { indexed };
+  }
+
   async sendSticker({
     chatJid,
     webpBase64,
+    isAnimated = true,
     quotedId = '',
     audioBase64 = '',
     audioMimeType = 'audio/ogg; codecs=opus',
-    audioSeconds = 0
+    audioSeconds = 0,
+    emoji = '🔊'
   }) {
     this.ensureConnected();
     const target = normalizeUserJid(chatJid);
@@ -1293,38 +1388,32 @@ export class BaileysManager {
     const stickerBuf = Buffer.from(webpBase64, 'base64');
     if (stickerBuf.length === 0) throw new Error('data sticker kosong');
 
-    await this.sock.sendMessage(
-      target,
-      { sticker: stickerBuf },
-      this.buildQuotedOption(target, quotedId)
-    );
-
-    let audioBytes = 0;
-    let soundSticker = false;
+    const quotedOption = this.buildQuotedOption(target, quotedId);
     if (audioBase64) {
       const audioBuf = Buffer.from(audioBase64, 'base64');
       if (audioBuf.length > 0) {
-        audioBytes = audioBuf.length;
-        soundSticker = true;
-        await this.sock.sendMessage(
+        const mod = await this.loadBaileys();
+        return sendSoundStickerWithBaileys({
+          sock: this.sock,
+          baileysMod: mod,
           target,
-          {
-            audio: audioBuf,
-            mimetype: audioMimeType || 'audio/ogg; codecs=opus',
-            ptt: true,
-            seconds: Number(audioSeconds) || undefined
-          },
-          this.buildQuotedOption(target, quotedId)
-        );
+          stickerBuf,
+          audioBuf,
+          audioMimeType,
+          audioSeconds,
+          isAnimated,
+          emoji,
+          quotedOption
+        });
       }
     }
 
+    await this.sock.sendMessage(target, { sticker: stickerBuf }, quotedOption);
     return {
       ok: true,
       target,
       bytes: stickerBuf.length,
-      ...(audioBytes > 0 ? { audioBytes } : {}),
-      soundSticker
+      soundSticker: false
     };
   }
 

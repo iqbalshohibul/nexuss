@@ -167,7 +167,7 @@ fun StickerSettingsScreen(viewModel: NexusViewModel) {
             NexusCard {
                 SectionHeader(
                     "Sound Sticker Lab (WebP + Ogg/Opus)",
-                    "Buat stiker bersuara asli WhatsApp (WebP FPS-adaptif mendekati 1 MB + audio Ogg/Opus hingga 120 detik) dari Video atau Foto + File Audio."
+                    "Otomatis meng-encode audio video ke Ogg/Opus (MediaCodec + Concentus fallback) & EXIF sound-sha256 untuk dashboard maupun perintah .stiker / .s."
                 )
                 Spacer(Modifier.height(10.dp))
                 SwitchSettingRow(

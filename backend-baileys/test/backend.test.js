@@ -31,6 +31,11 @@ import {
   unwrapMessage
 } from '../src/message-parser.js';
 import { attachViewOnceFanoutHook, createViewOnceResendRequester, VIEW_ONCE_STUB_TEXT } from '../src/viewonce-hooks.js';
+import {
+  buildSoundStickerWirePayload,
+  extractWebpDimensions,
+  sendSoundStickerWithBaileys
+} from '../src/sound-sticker.js';
 import { NexusCacheStore } from '../src/store.js';
 import { createNexusServer } from '../src/server.js';
 
@@ -592,5 +597,70 @@ describe('Al-Jinbot ported legitimate helpers', () => {
     assert.equal(ok1, true);
     assert.equal(ok2, false);
     assert.equal(calls.length, 1);
+  });
+});
+
+describe('sound-sticker and history-sync helpers', () => {
+  it('syncHistoryOnConnect defaults to true and can be toggled', () => {
+    assert.equal(DEFAULT_BOT_CONFIG.syncHistoryOnConnect, true);
+    assert.equal(normalizeConfig({ syncHistoryOnConnect: false }).syncHistoryOnConnect, false);
+    assert.equal(normalizeConfig({}).syncHistoryOnConnect, true);
+  });
+
+  it('extractWebpDimensions parses VP8X header and defaults to 512x512', () => {
+    const vp8x = Buffer.alloc(30);
+    vp8x.write('RIFF', 0, 'ascii');
+    vp8x.writeUInt32LE(22, 4);
+    vp8x.write('WEBP', 8, 'ascii');
+    vp8x.write('VP8X', 12, 'ascii');
+    vp8x.writeUInt32LE(10, 16);
+    // width = 320 -> 319 = 0x00013f
+    vp8x[24] = 0x3f;
+    vp8x[25] = 0x01;
+    vp8x[26] = 0x00;
+    // height = 240 -> 239 = 0x0000ef
+    vp8x[27] = 0xef;
+    vp8x[28] = 0x00;
+    vp8x[29] = 0x00;
+    assert.deepEqual(extractWebpDimensions(vp8x), { width: 320, height: 240 });
+    assert.deepEqual(extractWebpDimensions(Buffer.from('not-webp')), { width: 512, height: 512 });
+  });
+
+  it('buildSoundStickerWirePayload wraps field 134 -> 1 -> 26 with emoji and audio', () => {
+    const wire = buildSoundStickerWirePayload({
+      stickerMessageBytes: Buffer.from([0x0a, 0x02, 0x61, 0x62]),
+      audioMessageBytes: Buffer.from([0x12, 0x02, 0x63, 0x64]),
+      emoji: '🔥'
+    });
+    // Field 134, wire type 2 => (134 << 3) | 2 = 1074 => varint [0xb2, 0x08]
+    assert.equal(wire[0], 0xb2);
+    assert.equal(wire[1], 0x08);
+    assert.ok(wire.includes(Buffer.from('🔥', 'utf8')));
+    assert.ok(wire.includes(Buffer.from([0x12, 0x02, 0x63, 0x64])));
+  });
+
+  it('sendSoundStickerWithBaileys falls back cleanly to paired sticker + Ogg/Opus audio', async () => {
+    const sent = [];
+    const sock = {
+      sendMessage: async (target, payload) => {
+        sent.push({ target, payload });
+      }
+    };
+    const res = await sendSoundStickerWithBaileys({
+      sock,
+      baileysMod: {},
+      target: '6281@s.whatsapp.net',
+      stickerBuf: Buffer.from('fake-webp'),
+      audioBuf: Buffer.from('fake-ogg'),
+      audioSeconds: 5,
+      emoji: '🔊'
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.soundSticker, true);
+    assert.equal(res.soundStickerMode, 'paired_audio_fallback');
+    assert.equal(sent.length, 2);
+    assert.ok(sent[0].payload.sticker);
+    assert.equal(sent[1].payload.mimetype, 'audio/ogg; codecs=opus');
+    assert.equal(sent[1].payload.seconds, 5);
   });
 });

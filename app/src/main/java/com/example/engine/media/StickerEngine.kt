@@ -206,8 +206,10 @@ class StickerEngine(
 
         val wantsMp4 = normalizedMode == "MP4" || normalizedMode == "SPLIT"
         val wantsSticker = normalizedMode != "MP4"
-        val hasAnyAudioInput = (customAudioFile != null && customAudioFile.exists()) || meta.hasAudio
-        val wantsAudio = hasAnyAudioInput && normalizedMode != "MUTE"
+        val hasCustomAudio = customAudioFile != null && customAudioFile.exists()
+        val hasAnyAudioInput = hasCustomAudio || meta.hasAudio
+        val wantsAudio = hasAnyAudioInput && normalizedMode != "MUTE" &&
+            (normalizedMode == "AUDIO" || hasCustomAudio || settings.stickerIncludeAudioOpus)
         val maxDurationMs = settings.stickerMaxDurationSec.coerceIn(2, 120) * 1000L
         val trimDurationMs = meta.durationMs.coerceIn(500L, maxDurationMs)
 
@@ -215,6 +217,12 @@ class StickerEngine(
         var extractedAudio: MediaProcessingEngine.ExtractedAudio? = null
         var soundSha256: String? = null
         var warning: String? = null
+
+        if (normalizedMode == "AUDIO" && !hasAnyAudioInput) {
+            warning = "Video ini tidak memiliki trek audio; dikirim sebagai stiker animasi tanpa suara."
+        } else if (hasAnyAudioInput && normalizedMode != "MUTE" && !wantsAudio) {
+            warning = "Toggle 'Sertakan Audio Ogg/Opus' sedang nonaktif; aktifkan atau pakai mode AUDIO."
+        }
 
         if (wantsAudio) {
             val audioSource = customAudioFile?.takeIf { it.exists() } ?: videoFile
@@ -231,7 +239,7 @@ class StickerEngine(
             if (extractedAudio != null && extractedAudio.isOggOpus) {
                 soundSha256 = AnimatedWebpEncoder.computeSha256Base64(extractedAudio.file.readBytes())
             } else if (extractedAudio == null) {
-                warning = "Audio video tidak dapat di-transcode ke Ogg/Opus."
+                warning = "Audio video tidak dapat di-transcode ke Ogg/Opus (MediaCodec & Concentus gagal)."
             }
         }
 
