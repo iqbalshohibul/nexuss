@@ -23,6 +23,7 @@ import {
   extractMessageDetails,
   extractProtocolMessage,
   extractSecretEncryptedEdit,
+  hasDecryptableMedia,
   hasViewOnceWrapper,
   isDownloadable,
   isEditProtocol,
@@ -662,5 +663,30 @@ describe('sound-sticker and history-sync helpers', () => {
     assert.ok(sent[0].payload.sticker);
     assert.equal(sent[1].payload.mimetype, 'audio/ogg; codecs=opus');
     assert.equal(sent[1].payload.seconds, 5);
+  });
+
+  it('extractMessageDetails captures jpegThumbnail and hasDecryptableMedia requires mediaKey', () => {
+    const thumbBytes = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const withoutKey = extractMessageDetails({
+      imageMessage: {
+        url: 'https://mmg.whatsapp.net/x',
+        directPath: '/v/t62',
+        viewOnce: true,
+        jpegThumbnail: thumbBytes.toString('base64')
+      }
+    });
+    assert.equal(withoutKey.hasThumbnail, true);
+    assert.deepEqual(withoutKey.jpegThumbnail, thumbBytes);
+    assert.equal(isDownloadable(withoutKey), true);
+    assert.equal(hasDecryptableMedia(withoutKey), false);
+
+    const withKey = extractMessageDetails({
+      imageMessage: {
+        directPath: '/v/t62',
+        mediaKey: Buffer.from([1, 2, 3, 4]),
+        viewOnce: true
+      }
+    });
+    assert.equal(hasDecryptableMedia(withKey), true);
   });
 });

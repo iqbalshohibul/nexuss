@@ -25,6 +25,7 @@ import {
   extractMessageDetails,
   extractProtocolMessage,
   extractSecretEncryptedEdit,
+  hasDecryptableMedia,
   hasViewOnceWrapper,
   isBotReplyText,
   isDownloadable,
@@ -714,6 +715,25 @@ export class BaileysManager {
 
     // 2. Check honest ViewOnce unavailable stub — try standard placeholder resend (PDO) first
     if (isViewOnceStub(msg)) {
+      // Persist an immediate placeholder row so .peek and fan-out dedupe know this stanza exists during the PDO wait.
+      if (!this.store.getMessage(msgId)) {
+        this.store.upsertMessage({
+          messageId: msgId,
+          chatJid,
+          senderJid,
+          senderName,
+          sourceLabel,
+          messageType: 'VIEW_ONCE',
+          isGroup,
+          isStatus,
+          isViewOnce: true,
+          isFromMe,
+          mediaStatus: 'PENDING_RESEND',
+          failureReason: 'view_once_pending_resend',
+          timestamp: ts
+        });
+      }
+
       if (this.sock && !isFromMe) {
         this.requestViewOnceResend(this.sock, key, (m) => this.logger.info(`[view-once] ${m}`)).catch(() => {});
       }
@@ -789,10 +809,29 @@ export class BaileysManager {
     const quotedId = deepCtx?.stanzaId || '';
     const quotedParticipant = deepCtx?.participant || '';
     let quotedText = '';
+    let quotedMessageType = '';
+    let quotedMediaId = '';
+    let quotedMimeType = '';
+    let quotedReason = '';
+    let qUnwrapped = null;
+    let qDetails = null;
+    let isQVO = false;
+
+    const skipEcho = isFromMe && isBotReplyText(details.text || details.caption);
+    const prefix = String(this.config.prefix || '.').trim() || '.';
+    const cmdText = String(details.text || details.caption || '').trim();
+    const isCommand = Boolean(this.config.botEnabled && !skipEcho && cmdText.startsWith(prefix));
+    const cmdWord = isCommand
+      ? cmdText.slice(prefix.length).trim().split(/\s+/)[0]?.toLowerCase() || ''
+      : '';
+    const isPeekCmd = cmdWord === 'peek' || cmdWord === 'vv' || cmdWord === 'viewonce';
 
     if (deepCtx?.quotedMessage) {
-      const qUnwrapped = unwrapMessage(deepCtx.quotedMessage);
-      const qDetails = extractMessageDetails(qUnwrapped.message);
+      qUnwrapped = unwrapMessage(deepCtx.quotedMessage);
+      qDetails = extractMessageDetails(qUnwrapped.message);
+      isQVO = Boolean(qUnwrapped.isViewOnce || qDetails.mediaViewOnce || hasViewOnceWrapper(deepCtx.quotedMessage));
+      quotedMessageType = qDetails.msgType || '';
+      quotedMimeType = qDetails.mimeType || '';
       quotedText = qDetails.text || qDetails.caption || '';
       // Backfill pre-bot quoted messages so Anti-Delete/Anti-Edit/.peek can inspect them
       if (quotedId && !this.store.getMessage(quotedId) && (quotedText || qDetails.msgType !== 'TEXT')) {
@@ -810,7 +849,7 @@ export class BaileysManager {
           originalCaption: qDetails.caption,
           isGroup,
           isStatus,
-          isViewOnce: qUnwrapped.isViewOnce || qDetails.mediaViewOnce,
+          isViewOnce: isQVO,
           mimeType: qDetails.mimeType,
           fileName: qDetails.fileName,
           mediaStatus: 'METADATA_ONLY',
@@ -818,8 +857,6 @@ export class BaileysManager {
         });
       }
     }
-
-    const skipEcho = isFromMe && isBotReplyText(details.text || details.caption);
 
     let mediaId = '';
     let mediaPath = '';
@@ -898,17 +935,59 @@ export class BaileysManager {
       }
     }
 
-    // 3. Passive quoted-media watcher (skips self-DM so owner replies in chats/groups still work)
+    // 3. Quoted-media recovery (explicit .peek/.vv/.viewonce works even in self-DM; passive watcher respects peekWatchQuoted)
     const isSelfDm = Boolean(this.selfJid && isSameUserJid(chatJid, this.selfJid));
+    if (quotedId && isCommand && qDetails && qUnwrapped?.message && (isPeekCmd || this.config.viewOnceEnabled)) {
+      if (hasDecryptableMedia(qDetails)) {
+        try {
+          const fakeMsg = {
+            key: {
+              remoteJid: chatJid,
+              id: quotedId,
+              participant: quotedParticipant || undefined
+            },
+            message: qUnwrapped.message
+          };
+          const saved = await this.downloadAndCacheMedia(fakeMsg, qDetails);
+          quotedMediaId = saved.mediaId;
+          quotedMimeType = qDetails.mimeType || quotedMimeType;
+          this.store.upsertMessage({
+            messageId: quotedId,
+            chatJid,
+            senderJid: quotedParticipant ? this.getCachedPnForLid(stripDevice(quotedParticipant)) || stripDevice(quotedParticipant) : '',
+            senderName: jidUser(quotedParticipant || chatJid),
+            sourceLabel,
+            messageType: qDetails.msgType,
+            caption: qDetails.caption,
+            originalCaption: qDetails.caption,
+            isGroup,
+            isStatus,
+            isViewOnce: isQVO,
+            mediaId: saved.mediaId,
+            mediaPath: saved.path,
+            mimeType: qDetails.mimeType,
+            fileName: qDetails.fileName,
+            sizeBytes: saved.sizeBytes,
+            mediaStatus: 'SAVED',
+            timestamp: ts
+          });
+        } catch (err) {
+          quotedReason = `Unduhan media kutipan gagal (${err?.message || err}).`;
+        }
+      }
+    }
+
     if (
+      !quotedMediaId &&
       !isSelfDm &&
+      !isCommand &&
       this.config.peekWatchQuoted &&
       deepCtx?.quotedMessage &&
       quotedId &&
       this.config.viewOnceEnabled &&
       this.config.viewOnceSaveMedia
     ) {
-      await this.watchQuotedMedia({
+      const watched = await this.watchQuotedMedia({
         chatJid,
         quotedId,
         quotedParticipant,
@@ -916,6 +995,85 @@ export class BaileysManager {
         sourceLabel,
         ts
       });
+      if (watched?.mediaId) {
+        quotedMediaId = watched.mediaId;
+        if (watched.mimeType) quotedMimeType = watched.mimeType;
+      }
+    }
+
+    // Lookup cached quoted media if direct download did not yield one
+    if (!quotedMediaId && quotedId) {
+      const cached = this.store.getCachedMediaByMessageId(quotedId);
+      if (cached?.mediaId) {
+        quotedMediaId = cached.mediaId;
+        quotedReason = '';
+        if (!quotedMessageType || quotedMessageType === 'TEXT') {
+          quotedMessageType = cached.messageType || '';
+        }
+        if (!quotedMimeType) {
+          quotedMimeType = cached.mimeType || '';
+        }
+      }
+    }
+
+    // On-demand PDO resend when user explicitly replies .peek / .vv / .viewonce to an uncached ViewOnce
+    if (isPeekCmd && !quotedMediaId && quotedId) {
+      let pdoStatus = 'Perangkat belum terhubung untuk PDO resend.';
+      if (this.sock) {
+        let participantJid = quotedParticipant || '';
+        if (participantJid && participantJid.endsWith('@lid')) {
+          participantJid = await this.resolveLidToPn(participantJid, isGroup ? chatJid : null);
+        }
+        const resendKey = {
+          remoteJid: chatJid,
+          id: quotedId,
+          fromMe: false,
+          ...(participantJid ? { participant: participantJid } : {})
+        };
+        const sentPdo = await this.requestViewOnceResend(this.sock, resendKey, (m) =>
+          this.logger.info(`[view-once] on-demand ${m}`)
+        );
+        if (sentPdo) {
+          pdoStatus = 'PDO resend diminta, namun HP utama tidak mengembalikan media (ViewOnce kemungkinan sudah dibuka/kedaluwarsa).';
+          for (let i = 0; i < 12; i++) {
+            await sleep(450);
+            const cached = this.store.getCachedMediaByMessageId(quotedId);
+            if (cached?.mediaId) {
+              quotedMediaId = cached.mediaId;
+              quotedReason = '';
+              pdoStatus = '';
+              if (!quotedMessageType || quotedMessageType === 'TEXT') {
+                quotedMessageType = cached.messageType || '';
+              }
+              if (!quotedMimeType) {
+                quotedMimeType = cached.mimeType || '';
+              }
+              break;
+            }
+          }
+        } else {
+          pdoStatus = 'PDO resend tidak dikirim (sudah pernah diminta atau Baileys tidak mendukung API resend).';
+        }
+      }
+
+      // Honest fallback: if WhatsApp still included jpegThumbnail bytes in the quote, expose it clearly as a low-res preview.
+      if (!quotedMediaId && qDetails?.hasThumbnail && qDetails.jpegThumbnail) {
+        try {
+          const thumbSaved = this.cacheMediaBuffer(qDetails.jpegThumbnail, 'image/jpeg', 'peek_thumb.jpg');
+          quotedMediaId = thumbSaved.mediaId;
+          quotedMimeType = 'image/jpeg';
+          quotedReason = 'PREVIEW_THUMBNAIL';
+        } catch {
+          // ignore thumbnail cache write error
+        }
+      }
+
+      if (!quotedMediaId && !quotedReason) {
+        const thumbLen = qDetails?.jpegThumbnail?.length || 0;
+        quotedReason = `Media ViewOnce belum tersedia (url=${Boolean(qDetails?.hasURL)}, directPath=${Boolean(qDetails?.hasDirectPath)}, mediaKey=${Boolean(qDetails?.hasMediaKey)}, thumb=${thumbLen}B). ${pdoStatus}`;
+      }
+    } else if (isCommand && isQVO && !quotedMediaId && !quotedReason && qDetails && !qDetails.hasMediaKey) {
+      quotedReason = `Kutipan ViewOnce tidak menyertakan mediaKey/payload (url=${Boolean(qDetails.hasURL)}, directPath=${Boolean(qDetails.hasDirectPath)}, mediaKey=${Boolean(qDetails.hasMediaKey)}, thumb=${qDetails.jpegThumbnail?.length || 0}B).`;
     }
 
     // 4. Emit view_once event if detected
@@ -986,6 +1144,9 @@ export class BaileysManager {
         text: details.text,
         caption: details.caption,
         quotedMessageId: quotedId,
+        quotedMessageType,
+        quotedMediaId,
+        quotedMimeType,
         quotedText,
         isGroup,
         isStatus,
@@ -997,6 +1158,7 @@ export class BaileysManager {
         sizeBytes,
         mediaAvailable: mediaStatus === 'SAVED',
         mediaStatus,
+        reason: quotedReason || failureReason || '',
         timestamp: ts
       });
     }
@@ -1005,20 +1167,25 @@ export class BaileysManager {
   async watchQuotedMedia({ chatJid, quotedId, quotedParticipant, quotedMessage, sourceLabel, ts }) {
     const now = Date.now();
     const lastSeen = this.quotedWatchSeen.get(quotedId) || 0;
-    if (now - lastSeen < QUOTED_WATCH_DEDUPE_MS) return;
+    if (now - lastSeen < QUOTED_WATCH_DEDUPE_MS) return null;
 
     const existing = this.store.getCachedMediaByMessageId(quotedId);
     if (existing) {
       this.quotedWatchSeen.set(quotedId, now);
-      return;
+      return {
+        mediaId: existing.mediaId,
+        path: existing.path,
+        sizeBytes: existing.sizeBytes,
+        mimeType: existing.mimeType,
+        isVO: false
+      };
     }
 
     const qUnwrapped = unwrapMessage(quotedMessage);
-    if (!qUnwrapped.message) return;
+    if (!qUnwrapped.message) return null;
     const qDetails = extractMessageDetails(qUnwrapped.message);
-    if (!isDownloadable(qDetails)) return;
+    if (!isDownloadable(qDetails) || !qDetails.hasMediaKey) return null;
 
-    this.quotedWatchSeen.set(quotedId, now);
     const fakeMsg = {
       key: {
         remoteJid: chatJid,
@@ -1030,6 +1197,7 @@ export class BaileysManager {
 
     try {
       const saved = await this.downloadAndCacheMedia(fakeMsg, qDetails);
+      this.quotedWatchSeen.set(quotedId, now);
       const isVO = qUnwrapped.isViewOnce || qDetails.mediaViewOnce;
       this.store.upsertMessage({
         messageId: quotedId,
@@ -1068,8 +1236,10 @@ export class BaileysManager {
           timestamp: ts
         });
       }
+      return { ...saved, mimeType: qDetails.mimeType, isVO };
     } catch {
-      // Quoted media may already have expired on WhatsApp servers
+      // Do not permanently poison retry window on transient failure
+      return null;
     }
   }
 
@@ -1244,11 +1414,7 @@ export class BaileysManager {
         if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
           throw lastErr || new Error('buffer media kosong (0 bytes)');
         }
-        fs.writeFileSync(tmpPath, buffer);
-        fs.renameSync(tmpPath, targetPath);
-        const sizeBytes = validateMediaFile(targetPath, details.sizeBytes || 0);
-        this.store.pruneCacheFiles?.();
-        return { mediaId, path: targetPath, sizeBytes };
+        return this.cacheMediaBuffer(buffer, details.mimeType, details.fileName, details.sizeBytes || 0);
       } catch (err) {
         lastErr = err;
         try {
@@ -1260,6 +1426,30 @@ export class BaileysManager {
       }
     }
     throw lastErr || new Error('gagal mengunduh media');
+  }
+
+  cacheMediaBuffer(buffer, mimeType, fileName = '', expectedSize = 0) {
+    if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+      throw new Error('buffer media kosong (0 bytes)');
+    }
+    const mediaId = randomId(12);
+    const ext = extFromMime(mimeType);
+    const targetPath = safeCachePath(this.cacheDir, `${mediaId}${ext}`);
+    const tmpPath = safeCachePath(this.cacheDir, `${mediaId}${ext}.tmp`);
+    try {
+      fs.writeFileSync(tmpPath, buffer);
+      fs.renameSync(tmpPath, targetPath);
+      const sizeBytes = validateMediaFile(targetPath, expectedSize);
+      this.store.pruneCacheFiles?.();
+      return { mediaId, path: targetPath, sizeBytes, fileName };
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
   }
 
   ensureConnected() {

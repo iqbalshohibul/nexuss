@@ -109,6 +109,21 @@ function toSizeNumber(val) {
   return Number.isFinite(n) ? n : 0;
 }
 
+function toBufferOrNull(val) {
+  if (!val) return null;
+  if (Buffer.isBuffer(val)) return val.length > 0 ? val : null;
+  if (val instanceof Uint8Array) return val.byteLength > 0 ? Buffer.from(val) : null;
+  if (typeof val === 'string' && val.trim()) {
+    try {
+      const b = Buffer.from(val.trim(), 'base64');
+      return b.length > 0 ? b : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 export function extractMessageDetails(msg) {
   const res = {
     msgType: 'TEXT',
@@ -123,7 +138,9 @@ export function extractMessageDetails(msg) {
     mediaViewOnce: false,
     hasURL: false,
     hasDirectPath: false,
-    hasMediaKey: false
+    hasMediaKey: false,
+    jpegThumbnail: null,
+    hasThumbnail: false
   };
   if (!msg || typeof msg !== 'object') return res;
 
@@ -150,6 +167,9 @@ export function extractMessageDetails(msg) {
     res.hasURL = Boolean(node.url);
     res.hasDirectPath = Boolean(node.directPath);
     res.hasMediaKey = Boolean(node.mediaKey && node.mediaKey.length > 0);
+    const thumb = toBufferOrNull(node.jpegThumbnail);
+    res.jpegThumbnail = thumb;
+    res.hasThumbnail = Boolean(thumb && thumb.length > 0);
   };
 
   if (msg.imageMessage) {
@@ -187,6 +207,10 @@ export function extractMessageDetails(msg) {
 
 export function isDownloadable(details) {
   return Boolean(details?.mediaNode && details?.baileysMediaType && (details.hasURL || details.hasDirectPath));
+}
+
+export function hasDecryptableMedia(details) {
+  return Boolean(isDownloadable(details) && details.hasMediaKey);
 }
 
 export function isViewOnceStub(msg) {

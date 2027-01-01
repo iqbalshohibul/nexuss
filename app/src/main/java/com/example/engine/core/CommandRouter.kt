@@ -815,7 +815,16 @@ class CommandRouter(
                 val enable = valArg == "on"
                 repo.updateSetting("viewOnceSaveMedia", enable.toString())
                 backend.syncConfigToBackend()
-                return Triple(true, "Watch & cache media ViewOnce diatur ke ${onOff(enable)}.", false)
+                val extra = if (enable && event.quotedMessageId.isNotBlank()) {
+                    if (event.quotedMediaId.isNotBlank()) {
+                        "\nMedia kutipan berhasil ditemukan di cache. Balas ${p}peek untuk mengirimnya."
+                    } else {
+                        "\nCatatan: untuk pesan yang sudah lewat/dibuka sebelumnya, WhatsApp tidak lagi mengirim media ke perangkat tertaut; watch berlaku untuk ViewOnce berikutnya."
+                    }
+                } else {
+                    ""
+                }
+                return Triple(true, "Watch & cache media ViewOnce diatur ke ${onOff(enable)}.$extra", false)
             }
             "last", "ambil", "cache", "latest" -> {
                 if (event.chatJid == "local_console") {
@@ -948,9 +957,11 @@ class CommandRouter(
                 } else {
                     false
                 }
+                var dlError = ""
                 if (!downloaded && event.quotedMessageId.isNotBlank()) {
                     val dl = backend.downloadViewOnceById(event.quotedMessageId, tmpFile)
                     downloaded = dl.ok
+                    dlError = dl.error
                     if (dl.ok && dl.mimeType.isNotBlank()) {
                         mime = dl.mimeType
                         ext = when {
@@ -963,18 +974,29 @@ class CommandRouter(
                     }
                 }
                 if (!downloaded || !tmpFile.exists() || tmpFile.length() == 0L) {
-                    val detail = event.reason.ifBlank {
+                    val reasonParts = listOf(event.reason.trim(), dlError.trim()).filter { it.isNotBlank() }.distinct()
+                    val detail = if (reasonParts.isNotEmpty()) {
+                        "${reasonParts.joinToString(" | ")}\nCatatan: Jika ViewOnce sudah berstatus Dibuka di HP utama, server WA tidak lagi menyediakan media penuh maupun PDO resend ke sesi tertaut."
+                    } else {
                         "Media ViewOnce belum tersedia di cache backend karena server WA mengirim <unavailable type='view_once'/> pada sesi tertaut dan tidak menyertakan mediaKey/payload. Coba saat ViewOnce belum dibuka dan HP utama online (PDO resend), atau reply pesan ViewOnce dari HP utama agar quotedMessage ikut membawa media."
                     }
                     return Triple(false, detail, false)
                 }
+                val isPreviewThumb = event.reason.equals("PREVIEW_THUMBNAIL", ignoreCase = true)
                 val targets = resolvePeekTargets(settings.viewOnceTargetJid, event.chatJid)
                 val wibTime = WibTime.formatDateTime(event.timestamp)
                 val caption = buildString {
-                    append("[PEEK VIEWONCE]\n")
+                    if (isPreviewThumb) {
+                        append("[PEEK VIEWONCE • PREVIEW THUMBNAIL]\n")
+                    } else {
+                        append("[PEEK VIEWONCE]\n")
+                    }
                     append("Chat: ${event.sourceLabel.ifBlank { event.chatJid }}\n")
                     append("Tipe: ${event.quotedMessageType.ifBlank { "MEDIA" }}\n")
                     append("Waktu: $wibTime")
+                    if (isPreviewThumb) {
+                        append("\nCatatan: Media penuh tidak tersedia dari WhatsApp (sudah dibuka/dibatasi di perangkat tertaut). Ini hanya thumbnail pratinjau resolusi rendah dari kutipan.")
+                    }
                     if (event.quotedText.isNotBlank()) append("\nCaption: ${event.quotedText}")
                 }
                 var sentAny = false
@@ -987,7 +1009,7 @@ class CommandRouter(
                         file = tmpFile,
                         mimeType = mime,
                         caption = caption,
-                        fileName = "peek_viewonce.$ext",
+                        fileName = if (isPreviewThumb) "peek_preview.$ext" else "peek_viewonce.$ext",
                         quotedId = if (sameChat) event.messageId else null
                     )
                     if (res.ok) {
@@ -999,7 +1021,8 @@ class CommandRouter(
                 }
                 return if (sentAny) {
                     val destDesc = formatPeekDestSummary(settings.viewOnceTargetJid)
-                    Triple(true, "Media ViewOnce berhasil di-peek ($wibTime) dan dikirim ke $destDesc.", sentToOrigin)
+                    val label = if (isPreviewThumb) "Thumbnail pratinjau ViewOnce" else "Media ViewOnce"
+                    Triple(true, "$label berhasil di-peek ($wibTime) dan dikirim ke $destDesc.", sentToOrigin)
                 } else {
                     Triple(false, "Gagal mengirim hasil peek: $lastErr", false)
                 }

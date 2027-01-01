@@ -1108,6 +1108,7 @@ type extractedMedia struct {
 	hasURL        bool
 	hasDirectPath bool
 	hasMediaKey   bool
+	jpegThumbnail []byte
 }
 
 func unwrapMessage(root *waE2E.Message) (*waE2E.Message, bool) {
@@ -1204,6 +1205,7 @@ func extractMessageDetails(msg *waE2E.Message) extractedMedia {
 		res.hasURL = img.GetURL() != ""
 		res.hasDirectPath = img.GetDirectPath() != ""
 		res.hasMediaKey = len(img.GetMediaKey()) > 0
+		res.jpegThumbnail = img.GetJPEGThumbnail()
 		if res.hasURL || res.hasDirectPath {
 			res.downloadable = img
 		}
@@ -1221,6 +1223,7 @@ func extractMessageDetails(msg *waE2E.Message) extractedMedia {
 		res.hasURL = vid.GetURL() != ""
 		res.hasDirectPath = vid.GetDirectPath() != ""
 		res.hasMediaKey = len(vid.GetMediaKey()) > 0
+		res.jpegThumbnail = vid.GetJPEGThumbnail()
 		if res.hasURL || res.hasDirectPath {
 			res.downloadable = vid
 		}
@@ -1238,6 +1241,7 @@ func extractMessageDetails(msg *waE2E.Message) extractedMedia {
 		res.hasURL = ptv.GetURL() != ""
 		res.hasDirectPath = ptv.GetDirectPath() != ""
 		res.hasMediaKey = len(ptv.GetMediaKey()) > 0
+		res.jpegThumbnail = ptv.GetJPEGThumbnail()
 		if res.hasURL || res.hasDirectPath {
 			res.downloadable = ptv
 		}
@@ -1735,10 +1739,12 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 	var quotedID, quotedText, quotedType, quotedMediaID, quotedMime, quotedErr string
 	if details.ctxInfo != nil {
 		quotedID = details.ctxInfo.GetStanzaID()
+		var qDetails extractedMedia
+		var isQVO bool
 		if details.ctxInfo.GetQuotedMessage() != nil {
 			qInner, qUnwrappedVO := unwrapMessage(details.ctxInfo.GetQuotedMessage())
-			qDetails := extractMessageDetails(qInner)
-			isQVO := qUnwrappedVO || qDetails.mediaViewOnce
+			qDetails = extractMessageDetails(qInner)
+			isQVO = qUnwrappedVO || qDetails.mediaViewOnce
 			quotedType = qDetails.msgType
 			quotedText = strings.TrimSpace(qDetails.text)
 			if quotedText == "" {
@@ -1809,8 +1815,8 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 					log.Printf("[PEEK] Media unavailable for quoted stanza=%s type=%s err=%v", quotedID, qDetails.msgType, err)
 				}
 			} else if isCommand && isQVO && qDetails.downloadable == nil {
-				log.Printf("[PEEK] Quoted ViewOnce stub has no downloadable payload (stanza=%s, type=%s, hasURL=%v, hasDP=%v, hasKey=%v)",
-					quotedID, qDetails.msgType, qDetails.hasURL, qDetails.hasDirectPath, qDetails.hasMediaKey)
+				log.Printf("[PEEK] Quoted ViewOnce stub has no downloadable payload (stanza=%s, type=%s, hasURL=%v, hasDP=%v, hasKey=%v, thumbBytes=%d)",
+					quotedID, qDetails.msgType, qDetails.hasURL, qDetails.hasDirectPath, qDetails.hasMediaKey, len(qDetails.jpegThumbnail))
 			} else if !isCommand && cfg.ViewOnceEnabled && cfg.AutoPeekViewOnce && cfg.ViewOnceSaveMedia &&
 				!m.isSelfChatJID(v.Info.Chat, v.Info.RecipientAlt) &&
 				qDetails.downloadable != nil && qDetails.hasMediaKey {
@@ -1866,14 +1872,18 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 				if parsed, pErr := types.ParseJID(pStr); pErr == nil {
 					participantJID = parsed
 				}
+			} else if !v.Info.IsGroup && !m.isSelfChatJID(v.Info.Chat, v.Info.RecipientAlt) {
+				participantJID = m.resolveCanonicalJID(context.Background(), v.Info.Chat, v.Info.RecipientAlt)
 			}
 			m.recordRequestedVO(quotedID)
 			reqCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			reqMsg := m.client.BuildUnavailableMessageRequest(v.Info.Chat, participantJID, quotedID)
 			resp, pdoErr := m.client.SendPeerMessage(reqCtx, reqMsg)
 			cancel()
+			pdoStatus := ""
 			if pdoErr == nil {
 				m.recordPDORequest(resp.ID, quotedID)
+				pdoStatus = "PDO resend diminta, namun HP utama tidak mengembalikan media (ViewOnce kemungkinan sudah dibuka/kedaluwarsa)."
 				log.Printf("INFO: On-demand .%s PDO resend requested (reqID=%s, stanza=%s)", cmdWord, resp.ID, quotedID)
 				for waitIdx := 0; waitIdx < 12; waitIdx++ {
 					time.Sleep(450 * time.Millisecond)
@@ -1881,6 +1891,7 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 						if _, _, _, exists := m.GetCachedMedia(cm.MediaID); exists {
 							quotedMediaID = cm.MediaID
 							quotedErr = ""
+							pdoStatus = ""
 							if quotedType == "" || quotedType == "TEXT" {
 								quotedType = cm.MessageType
 							}
@@ -1893,8 +1904,31 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 					}
 				}
 			} else {
+				pdoStatus = fmt.Sprintf("PDO resend gagal dikirim (%v).", pdoErr)
 				log.Printf("WARN: On-demand .%s PDO resend failed (stanza=%s): %v", cmdWord, quotedID, pdoErr)
 			}
+
+			// Honest fallback: if WhatsApp still included jpegThumbnail bytes in the quote, expose it clearly as a low-res preview.
+			if quotedMediaID == "" && len(qDetails.jpegThumbnail) > 0 {
+				if id, _, _, cErr := m.cacheMediaBytes(qDetails.jpegThumbnail, "image/jpeg", "peek_thumb.jpg"); cErr == nil {
+					quotedMediaID = id
+					quotedMime = "image/jpeg"
+					quotedErr = "PREVIEW_THUMBNAIL"
+					log.Printf("[PEEK] Falling back to quoted jpegThumbnail preview (stanza=%s, mediaId=%s, bytes=%d)", quotedID, id, len(qDetails.jpegThumbnail))
+				}
+			}
+
+			if quotedMediaID == "" && quotedErr == "" {
+				quotedErr = fmt.Sprintf(
+					"Media ViewOnce belum tersedia (url=%v, directPath=%v, mediaKey=%v, thumb=%dB). %s",
+					qDetails.hasURL, qDetails.hasDirectPath, qDetails.hasMediaKey, len(qDetails.jpegThumbnail), pdoStatus,
+				)
+			}
+		} else if isCommand && isQVO && quotedMediaID == "" && quotedErr == "" && !qDetails.hasMediaKey {
+			quotedErr = fmt.Sprintf(
+				"Kutipan ViewOnce tidak menyertakan mediaKey/payload (url=%v, directPath=%v, mediaKey=%v, thumb=%dB).",
+				qDetails.hasURL, qDetails.hasDirectPath, qDetails.hasMediaKey, len(qDetails.jpegThumbnail),
+			)
 		}
 	}
 
@@ -2828,6 +2862,13 @@ func (m *Manager) downloadAndCache(dl whatsmeow.DownloadableMessage, mimeType, f
 		return "", "", nil, fmt.Errorf("media terpotong/rusak (dapat %d byte, harap ~%d byte)", len(data), expectedSize)
 	}
 
+	return m.cacheMediaBytes(data, mimeType, fileName)
+}
+
+func (m *Manager) cacheMediaBytes(data []byte, mimeType, fileName string) (string, string, []byte, error) {
+	if len(data) == 0 {
+		return "", "", nil, fmt.Errorf("media kosong (0 bytes)")
+	}
 	id := randomID(16)
 	ext := extFromMime(mimeType)
 	path, err := SafeCachePath(m.cacheDir, id+ext)
