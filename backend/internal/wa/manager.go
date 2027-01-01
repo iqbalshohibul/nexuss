@@ -229,6 +229,7 @@ type Manager struct {
 	pendingVOMu    sync.Mutex
 	pendingVO      map[string]bool
 	requestedVOIds map[string]time.Time
+	pdoReqToMsgID  map[string]string
 }
 
 func NewManager(ctx context.Context, dbDSN string, tempDir string) (*Manager, error) {
@@ -278,6 +279,7 @@ func NewManager(ctx context.Context, dbDSN string, tempDir string) (*Manager, er
 		lidToPN:        make(map[string]string, 64),
 		pendingVO:      make(map[string]bool, 32),
 		requestedVOIds: make(map[string]time.Time, 32),
+		pdoReqToMsgID:  make(map[string]string, 32),
 	}
 	if cacheDB != nil {
 		if persisted := m.LoadConfigFromDB(); persisted.Prefix != "" {
@@ -1468,8 +1470,13 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 		}
 	}
 	if v.UnavailableRequestID != "" {
-		log.Printf("INFO: Unavailable PDO resend arrived (reqID=%s, msgID=%s, chat=%s)", v.UnavailableRequestID, v.Info.ID, v.Info.Chat)
+		origVO := m.consumePDORequest(v.UnavailableRequestID)
+		log.Printf("INFO: Unavailable PDO resend arrived (reqID=%s, origID=%s, msgID=%s, chat=%s)", v.UnavailableRequestID, origVO, v.Info.ID, v.Info.Chat)
 		m.resolvePendingVO(v.UnavailableRequestID)
+		if origVO != "" {
+			m.resolvePendingVO(origVO)
+			m.consumeRequestedVO(origVO)
+		}
 		if m.consumeRequestedVO(v.UnavailableRequestID) {
 			wasRequestedVO = true
 		}
@@ -1724,13 +1731,14 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 		}(v.Info.Chat, v.Info.Sender, v.Info.ID)
 	}
 
-	// Extract quoted message media (for replying .sticker / .stiker / .toimg / .peek)
+	// Extract quoted message media (for replying .sticker / .stiker / .toimg / .peek / .vv / .viewonce)
 	var quotedID, quotedText, quotedType, quotedMediaID, quotedMime, quotedErr string
 	if details.ctxInfo != nil {
 		quotedID = details.ctxInfo.GetStanzaID()
 		if details.ctxInfo.GetQuotedMessage() != nil {
-			qInner, _ := unwrapMessage(details.ctxInfo.GetQuotedMessage())
+			qInner, qUnwrappedVO := unwrapMessage(details.ctxInfo.GetQuotedMessage())
 			qDetails := extractMessageDetails(qInner)
+			isQVO := qUnwrappedVO || qDetails.mediaViewOnce
 			quotedType = qDetails.msgType
 			quotedText = strings.TrimSpace(qDetails.text)
 			if quotedText == "" {
@@ -1740,22 +1748,78 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 
 			// 1) Try downloading directly from quoted protobuf (even if FileLength == 0)
 			if isCommand && qDetails.downloadable != nil && (qDetails.sizeBytes == 0 || qDetails.sizeBytes <= maxStickerInputSize) {
-				if id, _, _, err := m.downloadAndCache(qDetails.downloadable, qDetails.mimeType, qDetails.fileName, qDetails.sizeBytes); err == nil {
+				if id, p, data, err := m.downloadAndCache(qDetails.downloadable, qDetails.mimeType, qDetails.fileName, qDetails.sizeBytes); err == nil {
 					quotedMediaID = id
-					log.Printf("[PEEK] Quoted media downloaded directly (%s, mediaId=%s)", qDetails.msgType, id)
+					log.Printf("[PEEK] Quoted media downloaded directly (stanza=%s, type=%s, vo=%v, mediaId=%s, bytes=%d)", quotedID, qDetails.msgType, isQVO, id, len(data))
+					if quotedID != "" {
+						m.putCachedMessage(cachedMessage{
+							MessageID:       quotedID,
+							ChatJID:         v.Info.Chat.String(),
+							SenderJID:       resolvedSender.String(),
+							SenderName:      senderName,
+							SourceLabel:     sourceLabel,
+							MessageType:     qDetails.msgType,
+							Text:            qDetails.text,
+							Caption:         qDetails.caption,
+							OriginalText:    qDetails.text,
+							OriginalCaption: qDetails.caption,
+							IsGroup:         v.Info.IsGroup,
+							IsStatus:        isStatus,
+							IsViewOnce:      isQVO,
+							IsFromMe:        false,
+							MediaID:         id,
+							MediaPath:       p,
+							MimeType:        qDetails.mimeType,
+							FileName:        qDetails.fileName,
+							SizeBytes:       int64(len(data)),
+							MediaStatus:     "SAVED",
+							ReceivedAt:      receivedAt,
+							Timestamp:       now,
+						})
+					}
+					if isQVO {
+						m.broadcast(OutgoingEvent{
+							Type:             "view_once",
+							MessageID:        quotedID,
+							ChatJID:          v.Info.Chat.String(),
+							SenderJID:        resolvedSender.String(),
+							SenderName:       senderName,
+							SourceLabel:      sourceLabel,
+							MessageType:      qDetails.msgType,
+							Text:             qDetails.text,
+							Caption:          qDetails.caption,
+							MediaID:          id,
+							MimeType:         qDetails.mimeType,
+							FileName:         qDetails.fileName,
+							IsGroup:          v.Info.IsGroup,
+							IsStatus:         isStatus,
+							IsViewOnce:       true,
+							IsFromMe:         false,
+							AlreadyForwarded: false,
+							MediaSizeBytes:   int64(len(data)),
+							MediaAvailable:   true,
+							MediaStatus:      "SAVED",
+							ReceivedAt:       receivedAt,
+							SelfJID:          m.SelfJIDString(),
+							Timestamp:        now,
+						})
+					}
 				} else {
 					quotedErr = fmt.Sprintf("Unduhan media kutipan gagal (%v)", err)
 					log.Printf("[PEEK] Media unavailable for quoted stanza=%s type=%s err=%v", quotedID, qDetails.msgType, err)
 				}
+			} else if isCommand && isQVO && qDetails.downloadable == nil {
+				log.Printf("[PEEK] Quoted ViewOnce stub has no downloadable payload (stanza=%s, type=%s, hasURL=%v, hasDP=%v, hasKey=%v)",
+					quotedID, qDetails.msgType, qDetails.hasURL, qDetails.hasDirectPath, qDetails.hasMediaKey)
 			} else if !isCommand && cfg.ViewOnceEnabled && cfg.AutoPeekViewOnce && cfg.ViewOnceSaveMedia &&
-				!v.Info.IsFromMe && !m.isSelfChatJID(v.Info.Chat, v.Info.RecipientAlt) &&
+				!m.isSelfChatJID(v.Info.Chat, v.Info.RecipientAlt) &&
 				qDetails.downloadable != nil && qDetails.hasMediaKey {
 				maxVOBytes := int64(cfg.ViewOnceMaxSizeMb) * 1024 * 1024
 				if maxVOBytes <= 0 {
 					maxVOBytes = 20 * 1024 * 1024
 				}
 				if (qDetails.sizeBytes == 0 || qDetails.sizeBytes <= maxVOBytes) && m.markQuotedVODedup(quotedID) {
-					go m.watchQuotedMedia(cfg, v, quotedID, qDetails, senderName, sourceLabel, isStatus, now)
+					go m.watchQuotedMedia(cfg, v, quotedID, qDetails, isQVO, senderName, sourceLabel, isStatus, now)
 				}
 			}
 		}
@@ -1787,8 +1851,15 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 			}
 		}
 
-		// 3) On-demand PDO resend when user explicitly replies .peek to an uncached/locked ViewOnce bubble
-		isPeekCmd := isCommand && strings.HasPrefix(strings.ToLower(strings.TrimPrefix(cmdText, cfg.Prefix)), "peek")
+		// 3) On-demand PDO resend when user explicitly replies .peek / .vv / .viewonce to an uncached/locked ViewOnce bubble
+		cmdWord := ""
+		if isCommand {
+			fields := strings.Fields(strings.ToLower(strings.TrimPrefix(cmdText, cfg.Prefix)))
+			if len(fields) > 0 {
+				cmdWord = fields[0]
+			}
+		}
+		isPeekCmd := cmdWord == "peek" || cmdWord == "vv" || cmdWord == "viewonce"
 		if isPeekCmd && quotedMediaID == "" && quotedID != "" && m.client.Store.ID != nil {
 			participantJID := v.Info.Chat
 			if pStr := strings.TrimSpace(details.ctxInfo.GetParticipant()); pStr != "" {
@@ -1799,10 +1870,11 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 			m.recordRequestedVO(quotedID)
 			reqCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			reqMsg := m.client.BuildUnavailableMessageRequest(v.Info.Chat, participantJID, quotedID)
-			_, pdoErr := m.client.SendPeerMessage(reqCtx, reqMsg)
+			resp, pdoErr := m.client.SendPeerMessage(reqCtx, reqMsg)
 			cancel()
 			if pdoErr == nil {
-				log.Printf("INFO: On-demand .peek PDO resend requested for stanza=%s", quotedID)
+				m.recordPDORequest(resp.ID, quotedID)
+				log.Printf("INFO: On-demand .%s PDO resend requested (reqID=%s, stanza=%s)", cmdWord, resp.ID, quotedID)
 				for waitIdx := 0; waitIdx < 12; waitIdx++ {
 					time.Sleep(450 * time.Millisecond)
 					if cm, ok := m.getCachedMessage(quotedID); ok && cm.MediaID != "" {
@@ -1815,11 +1887,13 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 							if quotedMime == "" {
 								quotedMime = cm.MimeType
 							}
-							log.Printf("INFO: On-demand .peek PDO resend succeeded (stanza=%s, mediaId=%s)", quotedID, quotedMediaID)
+							log.Printf("INFO: On-demand .%s PDO resend succeeded (stanza=%s, mediaId=%s)", cmdWord, quotedID, quotedMediaID)
 							break
 						}
 					}
 				}
+			} else {
+				log.Printf("WARN: On-demand .%s PDO resend failed (stanza=%s): %v", cmdWord, quotedID, pdoErr)
 			}
 		}
 	}
@@ -1927,6 +2001,35 @@ func (m *Manager) consumeRequestedVO(id string) bool {
 	return false
 }
 
+func (m *Manager) recordPDORequest(reqID, origMsgID string) {
+	reqID = strings.TrimSpace(reqID)
+	origMsgID = strings.TrimSpace(origMsgID)
+	if reqID == "" || origMsgID == "" {
+		return
+	}
+	m.pendingVOMu.Lock()
+	if m.pdoReqToMsgID == nil {
+		m.pdoReqToMsgID = make(map[string]string, 32)
+	}
+	if len(m.pdoReqToMsgID) > 300 {
+		m.pdoReqToMsgID = make(map[string]string, 32)
+	}
+	m.pdoReqToMsgID[reqID] = origMsgID
+	m.pendingVOMu.Unlock()
+}
+
+func (m *Manager) consumePDORequest(reqID string) string {
+	reqID = strings.TrimSpace(reqID)
+	if reqID == "" {
+		return ""
+	}
+	m.pendingVOMu.Lock()
+	defer m.pendingVOMu.Unlock()
+	orig := m.pdoReqToMsgID[reqID]
+	delete(m.pdoReqToMsgID, reqID)
+	return orig
+}
+
 func (m *Manager) resolveViewOnceDests(cfg BotConfig, originChat types.JID) []string {
 	target := strings.TrimSpace(cfg.ViewOnceTargetJid)
 	origin := ""
@@ -1960,7 +2063,7 @@ func (m *Manager) resolveViewOnceDest(cfg BotConfig, originChat types.JID) strin
 	return dests[0]
 }
 
-func (m *Manager) watchQuotedMedia(cfg BotConfig, v *events.Message, quotedID string, qDetails extractedMedia, senderName, sourceLabel string, isStatus bool, now int64) {
+func (m *Manager) watchQuotedMedia(cfg BotConfig, v *events.Message, quotedID string, qDetails extractedMedia, isQVO bool, senderName, sourceLabel string, isStatus bool, now int64) {
 	if quotedID == "" || qDetails.downloadable == nil || !qDetails.hasMediaKey {
 		return
 	}
@@ -1977,7 +2080,7 @@ func (m *Manager) watchQuotedMedia(cfg BotConfig, v *events.Message, quotedID st
 	}
 	receivedAt := time.Now().UnixMilli()
 	mediaSize := int64(len(data))
-	isQVO := qDetails.mediaViewOnce
+	isQVO = isQVO || qDetails.mediaViewOnce
 	m.putCachedMessage(cachedMessage{
 		MessageID:       quotedID,
 		ChatJID:         v.Info.Chat.String(),
@@ -2076,11 +2179,12 @@ func (m *Manager) handleUndecryptableMessage(v *events.UndecryptableMessage) {
 		reqCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		reqMsg := m.client.BuildUnavailableMessageRequest(v.Info.Chat, v.Info.Sender, v.Info.ID)
-		_, err := m.client.SendPeerMessage(reqCtx, reqMsg)
+		resp, err := m.client.SendPeerMessage(reqCtx, reqMsg)
 		if err != nil {
 			log.Printf("WARN: PDO BuildUnavailableMessageRequest SendPeerMessage failed (id=%s): %v", v.Info.ID, err)
 		} else {
-			log.Printf("INFO: Requested primary device PDO resend via SendPeerMessage for ViewOnce id=%s", v.Info.ID)
+			m.recordPDORequest(resp.ID, v.Info.ID)
+			log.Printf("INFO: Requested primary device PDO resend via SendPeerMessage (reqID=%s, origID=%s)", resp.ID, v.Info.ID)
 		}
 	}
 	sendPDO()

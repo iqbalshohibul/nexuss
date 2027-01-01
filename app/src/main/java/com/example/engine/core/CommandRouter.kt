@@ -964,7 +964,7 @@ class CommandRouter(
                 }
                 if (!downloaded || !tmpFile.exists() || tmpFile.length() == 0L) {
                     val detail = event.reason.ifBlank {
-                        "Media ViewOnce belum tersedia di cache backend (server WA mengirim <unavailable type='view_once'/>). Pastikan profil Safari/Chrome & watch ON."
+                        "Media ViewOnce belum tersedia di cache backend karena server WA mengirim <unavailable type='view_once'/> pada sesi tertaut dan tidak menyertakan mediaKey/payload. Coba saat ViewOnce belum dibuka dan HP utama online (PDO resend), atau reply pesan ViewOnce dari HP utama agar quotedMessage ikut membawa media."
                     }
                     return Triple(false, detail, false)
                 }

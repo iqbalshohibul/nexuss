@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
 )
 
 func newTestManager(t *testing.T) (*Manager, string) {
@@ -36,6 +38,7 @@ func newTestManager(t *testing.T) (*Manager, string) {
 		lidToPN:        make(map[string]string),
 		pendingVO:      make(map[string]bool),
 		requestedVOIds: make(map[string]time.Time),
+		pdoReqToMsgID:  make(map[string]string),
 	}
 	return m, dbPath
 }
@@ -354,6 +357,36 @@ func TestResolveViewOnceDests_AndQuotedDedup(t *testing.T) {
 	}
 	if m.markQuotedVODedup("STANZA_1") {
 		t.Fatalf("expected duplicate markQuotedVODedup to return false")
+	}
+}
+
+func TestPDORequestCorrelation_AndQuotedViewOnceUnwrap(t *testing.T) {
+	m, _ := newTestManager(t)
+	m.markPendingVO("VO_ORIG_1")
+	m.recordPDORequest("PDO_REQ_99", "VO_ORIG_1")
+	if got := m.consumePDORequest("PDO_REQ_99"); got != "VO_ORIG_1" {
+		t.Fatalf("expected VO_ORIG_1, got %q", got)
+	}
+	if again := m.consumePDORequest("PDO_REQ_99"); again != "" {
+		t.Fatalf("expected empty after consume, got %q", again)
+	}
+	m.resolvePendingVO("VO_ORIG_1")
+	if m.hasPendingVO("VO_ORIG_1") {
+		t.Fatalf("expected VO_ORIG_1 pending cleared")
+	}
+
+	wrapped := &waE2E.Message{
+		ViewOnceMessageV2: &waE2E.FutureProofMessage{
+			Message: &waE2E.Message{
+				ImageMessage: &waE2E.ImageMessage{
+					Caption: proto.String("rahasia"),
+				},
+			},
+		},
+	}
+	inner, isVO := unwrapMessage(wrapped)
+	if !isVO || inner == nil || inner.GetImageMessage() == nil {
+		t.Fatalf("expected ViewOnceMessageV2 to unwrap with isVO=true, got isVO=%v inner=%v", isVO, inner)
 	}
 }
 
