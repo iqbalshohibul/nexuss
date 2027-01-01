@@ -1,0 +1,1189 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import pino from 'pino';
+import {
+  DEFAULT_BOT_CONFIG,
+  MAX_ANTI_DELETE_SIZE,
+  extFromMime,
+  formatWIB,
+  isSameUserJid,
+  jidUser,
+  normalizeCompanionProfile,
+  normalizeConfig,
+  normalizeUserJid,
+  randomId,
+  resolveViewOnceDests,
+  safeCachePath,
+  validateMediaFile
+} from './config.js';
+import {
+  extractMessageDetails,
+  extractProtocolMessage,
+  isBotReplyText,
+  isDownloadable,
+  isEditProtocol,
+  isRevokeProtocol,
+  isViewOnceStub,
+  unwrapMessage
+} from './message-parser.js';
+
+const execFileAsync = promisify(execFile);
+
+const QUOTED_WATCH_DEDUPE_MS = 10 * 60 * 1000;
+const RECONNECT_DELAY_MS = 4000;
+
+function toTimestampMs(val) {
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    return val < 1e12 ? val * 1000 : val;
+  }
+  if (typeof val === 'bigint') {
+    const n = Number(val);
+    return n < 1e12 ? n * 1000 : n;
+  }
+  if (val && typeof val.toNumber === 'function') {
+    const n = val.toNumber();
+    return n < 1e12 ? n * 1000 : n;
+  }
+  return Date.now();
+}
+
+function getDisconnectStatusCode(lastDisconnect) {
+  const err = lastDisconnect?.error;
+  return err?.output?.statusCode || err?.data?.statusCode || err?.statusCode || 0;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export class BaileysManager {
+  constructor({
+    store,
+    authDir,
+    tempDir,
+    cacheDir,
+    baileysLoader = () => import('@whiskeysockets/baileys'),
+    logger = null
+  }) {
+    this.store = store;
+    this.authDir = authDir;
+    this.tempDir = tempDir;
+    this.cacheDir = cacheDir || path.join(tempDir, 'cache');
+    this.baileysLoader = baileysLoader;
+    this.logger = logger || pino({ level: process.env.LOG_LEVEL || 'warn' });
+
+    fs.mkdirSync(this.authDir, { recursive: true });
+    fs.mkdirSync(this.tempDir, { recursive: true });
+    fs.mkdirSync(this.cacheDir, { recursive: true });
+
+    this.baileys = null;
+    this.sock = null;
+    this.connected = false;
+    this.jid = '';
+    this.selfJid = '';
+    this.pairingPhone = '';
+    this.config = this.store.loadConfig ? this.store.loadConfig() : { ...DEFAULT_BOT_CONFIG };
+
+    this.subscribers = new Set();
+    this.lidToPn = new Map();
+    this.groupNameCache = new Map();
+    this.quotedWatchSeen = new Map();
+    this.reconnectTimer = null;
+    this.shuttingDown = false;
+    this.ffmpegAvailable = false;
+    this.connectingPromise = null;
+  }
+
+  async init() {
+    this.ffmpegAvailable = await this.detectFfmpeg();
+    if (this.hasSavedSession()) {
+      await this.connect().catch((err) => {
+        this.emit('connection', { connected: false, error: err.message });
+      });
+    }
+  }
+
+  async detectFfmpeg() {
+    try {
+      await execFileAsync('ffmpeg', ['-version'], { timeout: 3000 });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  hasSavedSession() {
+    try {
+      return fs.existsSync(path.join(this.authDir, 'creds.json'));
+    } catch {
+      return false;
+    }
+  }
+
+  async loadBaileys() {
+    if (!this.baileys) {
+      const mod = await this.baileysLoader();
+      this.baileys = mod.default && typeof mod.default === 'function' ? mod : mod;
+    }
+    return this.baileys;
+  }
+
+  resolveBrowserTuple(mod, profile) {
+    const p = normalizeCompanionProfile(profile);
+    const Browsers = mod.Browsers;
+    if (Browsers) {
+      if (p === 'CHROME' && typeof Browsers.ubuntu === 'function') {
+        return Browsers.ubuntu('Chrome');
+      }
+      if (p === 'WINDOWS' && typeof Browsers.windows === 'function') {
+        return Browsers.windows('Desktop');
+      }
+      if (typeof Browsers.macOS === 'function') {
+        return Browsers.macOS('Safari');
+      }
+    }
+    if (p === 'CHROME') return ['Ubuntu', 'Chrome', '128.0.0'];
+    if (p === 'WINDOWS') return ['Windows', 'Desktop', '10.0'];
+    return ['Mac OS', 'Safari', '17.0'];
+  }
+
+  subscribe(fn) {
+    this.subscribers.add(fn);
+    return () => this.subscribers.delete(fn);
+  }
+
+  emit(type, payload = {}) {
+    const event = {
+      type,
+      ts: Date.now(),
+      ...payload
+    };
+    for (const fn of this.subscribers) {
+      try {
+        fn(event);
+      } catch {
+        // ignore subscriber errors
+      }
+    }
+  }
+
+  getConfig() {
+    return { ...this.config };
+  }
+
+  updateConfig(nextConfig = {}) {
+    const merged = normalizeConfig({ ...this.config, ...nextConfig });
+    this.config = this.store.saveConfig ? this.store.saveConfig(merged) : merged;
+    this.emit('config', { config: this.config });
+    return this.getConfig();
+  }
+
+  getStatus() {
+    return {
+      ok: true,
+      connected: this.connected,
+      jid: this.jid,
+      selfJid: this.selfJid,
+      ffmpegAvailable: this.ffmpegAvailable,
+      config: this.getConfig(),
+      ts: Date.now()
+    };
+  }
+
+  async connect() {
+    if (this.shuttingDown) return;
+    if (this.connectingPromise) return this.connectingPromise;
+
+    this.connectingPromise = (async () => {
+      const mod = await this.loadBaileys();
+      const makeWASocket = mod.default || mod.makeWASocket;
+      const { useMultiFileAuthState, fetchLatestBaileysVersion, DisconnectReason } = mod;
+
+      if (!makeWASocket || !useMultiFileAuthState) {
+        throw new Error('modul @whiskeysockets/baileys tidak lengkap');
+      }
+
+      this.clearReconnectTimer();
+      if (this.sock) {
+        try {
+          this.sock.ev.removeAllListeners();
+          this.sock.end(undefined);
+        } catch {
+          // ignore cleanup errors
+        }
+        this.sock = null;
+      }
+
+      const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
+      let version;
+      if (typeof fetchLatestBaileysVersion === 'function') {
+        try {
+          const v = await fetchLatestBaileysVersion();
+          version = v?.version;
+        } catch {
+          version = undefined;
+        }
+      }
+
+      const browser = this.resolveBrowserTuple(mod, this.config.companionProfile);
+      const sock = makeWASocket({
+        ...(version ? { version } : {}),
+        auth: state,
+        logger: this.logger,
+        browser,
+        printQRInTerminal: false,
+        markOnlineOnConnect: false,
+        syncFullHistory: false,
+        getMessage: async (key) => {
+          if (!key?.id) return undefined;
+          const saved = this.store.getMessage(key.id);
+          if (!saved?.text) return undefined;
+          return { conversation: saved.text };
+        }
+      });
+
+      this.sock = sock;
+
+      sock.ev.on('creds.update', async () => {
+        try {
+          await saveCreds();
+        } catch (err) {
+          this.logger.warn({ err }, 'gagal menyimpan kredensial');
+        }
+      });
+
+      sock.ev.on('contacts.upsert', (contacts) => this.recordContacts(contacts));
+      sock.ev.on('contacts.update', (contacts) => this.recordContacts(contacts));
+
+      sock.ev.on('connection.update', (update) => {
+        const { connection, lastDisconnect, qr } = update;
+        if (qr) {
+          this.emit('qr', { qr });
+        }
+        if (connection === 'open') {
+          this.connected = true;
+          this.jid = sock.user?.id || '';
+          this.selfJid = this.jid ? `${jidUser(this.jid)}@s.whatsapp.net` : '';
+          this.emit('connection', {
+            connected: true,
+            jid: this.jid,
+            selfJid: this.selfJid
+          });
+        } else if (connection === 'close') {
+          const code = getDisconnectStatusCode(lastDisconnect);
+          const loggedOutCode = DisconnectReason?.loggedOut ?? 401;
+          this.connected = false;
+          this.emit('connection', {
+            connected: false,
+            jid: this.jid,
+            selfJid: this.selfJid,
+            statusCode: code,
+            loggedOut: code === loggedOutCode
+          });
+          if (!this.shuttingDown && code !== loggedOutCode && this.hasSavedSession()) {
+            this.scheduleReconnect();
+          }
+        }
+      });
+
+      sock.ev.on('messages.upsert', async (event) => {
+        const list = Array.isArray(event?.messages) ? event.messages : [];
+        for (const msg of list) {
+          try {
+            await this.handleIncomingMessage(msg, event?.type || 'notify');
+          } catch (err) {
+            this.logger.warn({ err, msgId: msg?.key?.id }, 'error memproses pesan masuk');
+          }
+        }
+      });
+
+      sock.ev.on('messages.update', async (updates) => {
+        const list = Array.isArray(updates) ? updates : [];
+        for (const item of list) {
+          try {
+            await this.handleMessageUpdate(item);
+          } catch (err) {
+            this.logger.warn({ err, msgId: item?.key?.id }, 'error memproses update pesan');
+          }
+        }
+      });
+    })();
+
+    try {
+      await this.connectingPromise;
+    } finally {
+      this.connectingPromise = null;
+    }
+  }
+
+  scheduleReconnect() {
+    this.clearReconnectTimer();
+    this.reconnectTimer = setTimeout(() => {
+      if (!this.shuttingDown) {
+        this.connect().catch((err) => {
+          this.logger.warn({ err }, 'auto-reconnect gagal');
+          this.scheduleReconnect();
+        });
+      }
+    }, RECONNECT_DELAY_MS);
+  }
+
+  clearReconnectTimer() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  recordContacts(contacts = []) {
+    for (const c of contacts) {
+      if (c?.lid && c?.id && String(c.id).endsWith('@s.whatsapp.net')) {
+        this.lidToPn.set(c.lid, c.id);
+      }
+    }
+  }
+
+  resolveSenderJid(key = {}) {
+    const alt = key.participantAlt || key.remoteJidAlt || '';
+    if (alt && String(alt).endsWith('@s.whatsapp.net')) {
+      if (key.participant?.endsWith('@lid')) this.lidToPn.set(key.participant, alt);
+      if (key.remoteJid?.endsWith('@lid')) this.lidToPn.set(key.remoteJid, alt);
+      return alt;
+    }
+    const raw = key.participant || key.remoteJid || '';
+    if (raw.endsWith('@lid') && this.lidToPn.has(raw)) {
+      return this.lidToPn.get(raw);
+    }
+    return raw;
+  }
+
+  async resolveSourceLabel(chatJid, isGroup, isStatus) {
+    if (isStatus) return 'Status';
+    if (!isGroup) return 'Private Chat';
+    if (this.groupNameCache.has(chatJid)) return this.groupNameCache.get(chatJid);
+    if (this.sock && typeof this.sock.groupMetadata === 'function') {
+      try {
+        const meta = await this.sock.groupMetadata(chatJid);
+        if (meta?.subject) {
+          this.groupNameCache.set(chatJid, meta.subject);
+          return meta.subject;
+        }
+      } catch {
+        // ignore metadata errors
+      }
+    }
+    return chatJid;
+  }
+
+  async pair({ phone = '', companionProfile = '' } = {}) {
+    const cleanPhone = String(phone).replace(/\D/g, '');
+    if (!cleanPhone) {
+      throw new Error('nomor telepon wajib diisi');
+    }
+    if (companionProfile) {
+      this.updateConfig({ companionProfile });
+    }
+    this.pairingPhone = cleanPhone;
+
+    await this.connect();
+
+    if (this.connected) {
+      return {
+        pairingCode: '',
+        connected: true,
+        jid: this.jid,
+        selfJid: this.selfJid
+      };
+    }
+
+    if (!this.sock || typeof this.sock.requestPairingCode !== 'function') {
+      throw new Error('socket Baileys tidak mendukung pairing code');
+    }
+
+    // Small delay allows noise handshake to initialize before pairing code request
+    await sleep(600);
+    const code = await this.sock.requestPairingCode(cleanPhone);
+    const formatted = String(code || '').trim();
+    this.emit('pairing_code', { pairingCode: formatted, phone: cleanPhone });
+    return {
+      pairingCode: formatted,
+      connected: this.connected,
+      jid: this.jid,
+      selfJid: this.selfJid
+    };
+  }
+
+  async reconnect() {
+    await this.connect();
+    return {
+      connected: this.connected,
+      jid: this.jid,
+      selfJid: this.selfJid
+    };
+  }
+
+  async disconnect() {
+    this.clearReconnectTimer();
+    this.connected = false;
+    if (this.sock) {
+      try {
+        this.sock.ev.removeAllListeners();
+        this.sock.end(undefined);
+      } catch {
+        // ignore
+      }
+      this.sock = null;
+    }
+    this.emit('connection', { connected: false, jid: this.jid, selfJid: this.selfJid });
+    return { ok: true };
+  }
+
+  async logout() {
+    this.clearReconnectTimer();
+    let warning = '';
+    if (this.sock) {
+      try {
+        if (typeof this.sock.logout === 'function') {
+          await this.sock.logout();
+        }
+      } catch (err) {
+        warning = err.message || 'logout remote gagal';
+      }
+      try {
+        this.sock.ev.removeAllListeners();
+        this.sock.end(undefined);
+      } catch {
+        // ignore
+      }
+      this.sock = null;
+    }
+    this.connected = false;
+    this.jid = '';
+    this.selfJid = '';
+    try {
+      fs.rmSync(this.authDir, { recursive: true, force: true });
+      fs.mkdirSync(this.authDir, { recursive: true });
+    } catch (err) {
+      if (!warning) warning = err.message;
+    }
+    this.emit('connection', { connected: false, jid: '', selfJid: '', loggedOut: true });
+    return warning ? { ok: true, warning } : { ok: true };
+  }
+
+  async handleMessageUpdate(item) {
+    const key = item?.key || {};
+    const update = item?.update || {};
+    const msgId = key.id || '';
+    if (!msgId) return;
+
+    // WhatsApp may deliver edits or revokes via messages.update
+    if (update.messageStubType === 1 || update.message === null) {
+      await this.processRevoke(key, msgId, Date.now());
+      return;
+    }
+
+    if (update.message) {
+      const pm = extractProtocolMessage(update.message);
+      if (pm && isRevokeProtocol(pm)) {
+        await this.processRevoke(pm.key || key, pm.key?.id || msgId, Date.now());
+        return;
+      }
+      if (pm && isEditProtocol(pm)) {
+        await this.processEdit(key, pm, Date.now());
+        return;
+      }
+      const { message } = unwrapMessage(update.message);
+      if (message) {
+        const details = extractMessageDetails(message);
+        const text = details.text || details.caption;
+        if (text) {
+          await this.processEditContent({
+            key,
+            targetMsgId: msgId,
+            messageType: details.msgType,
+            newText: details.text,
+            newCaption: details.caption,
+            editTimestamp: Date.now()
+          });
+        }
+      }
+    }
+  }
+
+  async handleIncomingMessage(msg, upsertType = 'notify') {
+    if (!msg?.key?.id) return;
+    const key = msg.key;
+    const msgId = key.id;
+    const chatJid = key.remoteJid || '';
+    const isGroup = chatJid.endsWith('@g.us');
+    const isStatus = chatJid === 'status@broadcast';
+    const isFromMe = Boolean(key.fromMe);
+    const senderJid = isFromMe && this.selfJid ? this.selfJid : this.resolveSenderJid(key);
+    const senderName = String(msg.pushName || jidUser(senderJid) || 'Unknown').trim();
+    const ts = toTimestampMs(msg.messageTimestamp);
+    const sourceLabel = await this.resolveSourceLabel(chatJid, isGroup, isStatus);
+
+    // 1. Check protocol messages (revoke / edit)
+    const pm = extractProtocolMessage(msg.message);
+    if (pm) {
+      if (isRevokeProtocol(pm)) {
+        await this.processRevoke({ ...key, remoteJid: chatJid }, pm.key?.id || msgId, ts);
+        return;
+      }
+      if (isEditProtocol(pm)) {
+        await this.processEdit(key, pm, ts);
+        return;
+      }
+    }
+
+    // 2. Check honest ViewOnce unavailable stub reported by WhatsApp server
+    if (isViewOnceStub(msg)) {
+      this.store.upsertMessage({
+        messageId: msgId,
+        chatJid,
+        senderJid,
+        senderName,
+        sourceLabel,
+        messageType: 'VIEW_ONCE',
+        isGroup,
+        isStatus,
+        isViewOnce: true,
+        isFromMe,
+        mediaStatus: 'UNAVAILABLE',
+        failureReason: 'view_once_unavailable',
+        timestamp: ts
+      });
+
+      this.emit('view_once', {
+        messageId: msgId,
+        chatJid,
+        senderJid,
+        senderName,
+        sourceLabel,
+        messageType: 'VIEW_ONCE',
+        isGroup,
+        isViewOnce: true,
+        mediaAvailable: false,
+        mediaStatus: 'UNAVAILABLE',
+        failureReason: 'view_once_unavailable',
+        timestamp: ts
+      });
+
+      if (this.config.viewOnceEnabled && this.config.viewOnceNotify && !isFromMe) {
+        const dests = resolveViewOnceDests(this.config, chatJid, this.selfJid);
+        const notice = [
+          '[VIEWONCE]',
+          `Dari: ${senderName} (${sourceLabel})`,
+          `ID: ${msgId}`,
+          `Waktu: ${formatWIB(ts)}`,
+          'Status: Media ViewOnce tidak disediakan oleh server WhatsApp untuk perangkat tertaut ini.'
+        ].join('\n');
+        for (const dest of dests) {
+          const target = dest === 'self' ? this.selfJid : dest;
+          if (target) await this.sendText({ chatJid: target, text: notice }).catch(() => {});
+        }
+      }
+      return;
+    }
+
+    if (!msg.message) return;
+
+    const { message: unwrapped, isViewOnce: wrappedVO } = unwrapMessage(msg.message);
+    if (!unwrapped) return;
+
+    const details = extractMessageDetails(unwrapped);
+    const isVO = wrappedVO || details.mediaViewOnce || Boolean(key.isViewOnce);
+    const quotedId = details.ctxInfo?.stanzaId || '';
+    const quotedParticipant = details.ctxInfo?.participant || '';
+    let quotedText = '';
+
+    if (details.ctxInfo?.quotedMessage) {
+      const qUnwrapped = unwrapMessage(details.ctxInfo.quotedMessage);
+      const qDetails = extractMessageDetails(qUnwrapped.message);
+      quotedText = qDetails.text || qDetails.caption || '';
+    }
+
+    const skipEcho = isFromMe && isBotReplyText(details.text || details.caption);
+
+    let mediaId = '';
+    let mediaPath = '';
+    let sizeBytes = details.sizeBytes || 0;
+    let mediaStatus = isDownloadable(details) ? 'PENDING' : 'METADATA_ONLY';
+    let failureReason = '';
+
+    const shouldCacheMedia =
+      isDownloadable(details) &&
+      ((isVO && this.config.viewOnceEnabled && this.config.viewOnceSaveMedia) ||
+        (!isVO && this.config.antiDeleteEnabled && this.config.antiDeleteSaveMedia));
+
+    if (shouldCacheMedia && !skipEcho) {
+      const maxAllowed = isVO
+        ? Number(this.config.viewOnceMaxSizeMb || 20) * 1024 * 1024
+        : MAX_ANTI_DELETE_SIZE;
+
+      if (details.sizeBytes > maxAllowed) {
+        mediaStatus = 'TOO_LARGE';
+        failureReason = `ukuran ${details.sizeBytes} byte melebihi batas ${maxAllowed} byte`;
+      } else {
+        try {
+          const saved = await this.downloadAndCacheMedia(msg, details);
+          mediaId = saved.mediaId;
+          mediaPath = saved.path;
+          sizeBytes = saved.sizeBytes;
+          mediaStatus = 'SAVED';
+        } catch (err) {
+          mediaStatus = 'FAILED';
+          failureReason = err.message || 'gagal mengunduh media';
+        }
+      }
+    }
+
+    if (!skipEcho) {
+      this.store.upsertMessage({
+        messageId: msgId,
+        chatJid,
+        senderJid,
+        senderName,
+        sourceLabel,
+        messageType: details.msgType,
+        text: details.text,
+        caption: details.caption,
+        originalText: details.text,
+        originalCaption: details.caption,
+        quotedMessageId: quotedId,
+        quotedText,
+        isGroup,
+        isStatus,
+        isViewOnce: isVO,
+        isFromMe,
+        mediaId,
+        mediaPath,
+        mimeType: details.mimeType,
+        fileName: details.fileName,
+        sizeBytes,
+        mediaStatus,
+        failureReason,
+        timestamp: ts
+      });
+    }
+
+    // 3. Passive quoted-media watcher (skips self-DM so owner replies in chats/groups still work)
+    const isSelfDm = Boolean(this.selfJid && isSameUserJid(chatJid, this.selfJid));
+    if (
+      !isSelfDm &&
+      details.ctxInfo?.quotedMessage &&
+      quotedId &&
+      this.config.viewOnceEnabled &&
+      this.config.viewOnceSaveMedia
+    ) {
+      await this.watchQuotedMedia({
+        chatJid,
+        quotedId,
+        quotedParticipant,
+        quotedMessage: details.ctxInfo.quotedMessage,
+        sourceLabel,
+        ts
+      });
+    }
+
+    // 4. Emit view_once event if detected
+    if (isVO && !skipEcho) {
+      this.emit('view_once', {
+        messageId: msgId,
+        chatJid,
+        senderJid,
+        senderName,
+        sourceLabel,
+        messageType: details.msgType,
+        caption: details.caption,
+        isGroup,
+        isViewOnce: true,
+        mediaId,
+        mimeType: details.mimeType,
+        fileName: details.fileName,
+        sizeBytes,
+        mediaAvailable: mediaStatus === 'SAVED',
+        mediaStatus,
+        failureReason,
+        timestamp: ts
+      });
+
+      if (this.config.viewOnceEnabled && this.config.autoPeekViewOnce && !isFromMe && upsertType === 'notify') {
+        const dests = resolveViewOnceDests(this.config, chatJid, this.selfJid);
+        const header = [
+          '[VIEWONCE]',
+          `Dari: ${senderName} (${sourceLabel})`,
+          `ID: ${msgId}`,
+          `Waktu: ${formatWIB(ts)}`,
+          details.caption ? `Caption: ${details.caption}` : ''
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        for (const dest of dests) {
+          const target = dest === 'self' ? this.selfJid : dest;
+          if (!target) continue;
+          if (mediaStatus === 'SAVED' && mediaPath) {
+            const buf = fs.readFileSync(mediaPath);
+            await this.sendMedia({
+              chatJid: target,
+              mimeType: details.mimeType,
+              base64: buf.toString('base64'),
+              caption: header,
+              fileName: details.fileName || `viewonce${extFromMime(details.mimeType)}`
+            }).catch(() => {});
+          } else if (this.config.viewOnceNotify) {
+            await this.sendText({
+              chatJid: target,
+              text: `${header}\nStatus: ${failureReason || 'Media tidak tersedia.'}`
+            }).catch(() => {});
+          }
+        }
+      }
+    }
+
+    // 5. Emit generic message event for Android command router / UI
+    if (!skipEcho) {
+      this.emit('message', {
+        messageId: msgId,
+        chatJid,
+        senderJid,
+        senderName,
+        sourceLabel,
+        messageType: details.msgType,
+        text: details.text,
+        caption: details.caption,
+        quotedMessageId: quotedId,
+        quotedText,
+        isGroup,
+        isStatus,
+        isViewOnce: isVO,
+        isFromMe,
+        mediaId,
+        mimeType: details.mimeType,
+        fileName: details.fileName,
+        sizeBytes,
+        mediaAvailable: mediaStatus === 'SAVED',
+        mediaStatus,
+        timestamp: ts
+      });
+    }
+  }
+
+  async watchQuotedMedia({ chatJid, quotedId, quotedParticipant, quotedMessage, sourceLabel, ts }) {
+    const now = Date.now();
+    const lastSeen = this.quotedWatchSeen.get(quotedId) || 0;
+    if (now - lastSeen < QUOTED_WATCH_DEDUPE_MS) return;
+
+    const existing = this.store.getCachedMediaByMessageId(quotedId);
+    if (existing) {
+      this.quotedWatchSeen.set(quotedId, now);
+      return;
+    }
+
+    const qUnwrapped = unwrapMessage(quotedMessage);
+    if (!qUnwrapped.message) return;
+    const qDetails = extractMessageDetails(qUnwrapped.message);
+    if (!isDownloadable(qDetails)) return;
+
+    this.quotedWatchSeen.set(quotedId, now);
+    const fakeMsg = {
+      key: {
+        remoteJid: chatJid,
+        id: quotedId,
+        participant: quotedParticipant || undefined
+      },
+      message: qUnwrapped.message
+    };
+
+    try {
+      const saved = await this.downloadAndCacheMedia(fakeMsg, qDetails);
+      const isVO = qUnwrapped.isViewOnce || qDetails.mediaViewOnce;
+      this.store.upsertMessage({
+        messageId: quotedId,
+        chatJid,
+        senderJid: quotedParticipant || '',
+        senderName: jidUser(quotedParticipant || chatJid),
+        sourceLabel,
+        messageType: qDetails.msgType,
+        caption: qDetails.caption,
+        originalCaption: qDetails.caption,
+        isGroup: chatJid.endsWith('@g.us'),
+        isViewOnce: isVO,
+        mediaId: saved.mediaId,
+        mediaPath: saved.path,
+        mimeType: qDetails.mimeType,
+        fileName: qDetails.fileName,
+        sizeBytes: saved.sizeBytes,
+        mediaStatus: 'SAVED',
+        timestamp: ts
+      });
+      if (isVO) {
+        this.emit('view_once', {
+          messageId: quotedId,
+          chatJid,
+          senderJid: quotedParticipant || '',
+          sourceLabel,
+          messageType: qDetails.msgType,
+          caption: qDetails.caption,
+          isViewOnce: true,
+          mediaId: saved.mediaId,
+          mimeType: qDetails.mimeType,
+          fileName: qDetails.fileName,
+          sizeBytes: saved.sizeBytes,
+          mediaAvailable: true,
+          mediaStatus: 'SAVED',
+          timestamp: ts
+        });
+      }
+    } catch {
+      // Quoted media may already have expired on WhatsApp servers
+    }
+  }
+
+  async processRevoke(targetKey, targetMsgId, ts) {
+    if (!targetMsgId) return;
+    const saved = this.store.getMessage(targetMsgId);
+    this.store.markDeleted(targetMsgId, ts);
+
+    const chatJid = targetKey?.remoteJid || saved?.chatJid || '';
+    const isGroup = chatJid.endsWith('@g.us');
+    const senderName = saved?.senderName || jidUser(targetKey?.participant || chatJid);
+    const sourceLabel = saved?.sourceLabel || (await this.resolveSourceLabel(chatJid, isGroup, false));
+
+    this.emit('anti_delete', {
+      messageId: targetMsgId,
+      chatJid,
+      senderJid: saved?.senderJid || targetKey?.participant || '',
+      senderName,
+      sourceLabel,
+      messageType: saved?.messageType || 'TEXT',
+      text: saved?.originalText || saved?.text || '',
+      caption: saved?.originalCaption || saved?.caption || '',
+      mediaId: saved?.mediaId || '',
+      mimeType: saved?.mimeType || '',
+      fileName: saved?.fileName || '',
+      sizeBytes: saved?.sizeBytes || 0,
+      mediaAvailable: Boolean(saved?.mediaAvailable),
+      isGroup,
+      deletedAt: ts,
+      timestamp: saved?.timestamp || ts
+    });
+
+    const allowed =
+      this.config.antiDeleteEnabled &&
+      ((isGroup && this.config.antiDeleteGroup) || (!isGroup && this.config.antiDeletePrivate));
+
+    if (!allowed || !saved) return;
+
+    const target = this.config.antiDeleteTargetJid || this.selfJid;
+    if (!target) return;
+
+    const lines = [
+      '[ANTI-DELETE]',
+      `Pengirim: ${senderName} (${sourceLabel})`,
+      `ID: ${targetMsgId}`,
+      `Dihapus: ${formatWIB(ts)}`,
+      saved.originalText || saved.text ? `Isi: ${saved.originalText || saved.text}` : '',
+      saved.originalCaption || saved.caption ? `Caption: ${saved.originalCaption || saved.caption}` : ''
+    ].filter(Boolean);
+
+    await this.sendText({ chatJid: target, text: lines.join('\n') }).catch(() => {});
+  }
+
+  async processEdit(key, pm, ts) {
+    const targetMsgId = pm?.key?.id || key?.id || '';
+    if (!targetMsgId || !pm?.editedMessage) return;
+
+    const { message } = unwrapMessage(pm.editedMessage);
+    if (!message) return;
+    const details = extractMessageDetails(message);
+    await this.processEditContent({
+      key: { ...key, remoteJid: pm?.key?.remoteJid || key?.remoteJid },
+      targetMsgId,
+      messageType: details.msgType,
+      newText: details.text,
+      newCaption: details.caption,
+      editTimestamp: pm.timestampMs ? toTimestampMs(pm.timestampMs) : ts
+    });
+  }
+
+  async processEditContent({ key, targetMsgId, messageType, newText, newCaption, editTimestamp }) {
+    const saved = this.store.getMessage(targetMsgId);
+    const chatJid = key?.remoteJid || saved?.chatJid || '';
+    const isGroup = chatJid.endsWith('@g.us');
+    const isStatus = chatJid === 'status@broadcast';
+    const senderJid = saved?.senderJid || this.resolveSenderJid(key);
+    const senderName = saved?.senderName || jidUser(senderJid);
+    const sourceLabel = saved?.sourceLabel || (await this.resolveSourceLabel(chatJid, isGroup, isStatus));
+
+    const result = this.store.recordRevisionTx({
+      messageId: targetMsgId,
+      chatJid,
+      senderJid,
+      senderName,
+      sourceLabel,
+      messageType: messageType || saved?.messageType || 'TEXT',
+      newText,
+      newCaption,
+      isGroup,
+      isStatus,
+      editTimestamp,
+      originalTimestamp: saved?.timestamp || editTimestamp
+    });
+
+    if (result.isDuplicate) return;
+
+    this.emit('anti_edit', {
+      ...result.revision,
+      originalFound: result.originalFound,
+      previousAvailable: result.previousAvailable,
+      isGroup
+    });
+
+    const allowed =
+      this.config.antiEditEnabled &&
+      this.config.antiEditNotify &&
+      ((isGroup && this.config.antiEditGroup) || (!isGroup && this.config.antiEditPrivate));
+
+    if (!allowed) return;
+    const target = this.config.antiEditTargetJid || this.selfJid;
+    if (!target) return;
+
+    const rev = result.revision;
+    const lines = [
+      '[ANTI-EDIT]',
+      `Pengirim: ${senderName} (${sourceLabel})`,
+      `Revisi #${rev.revisionNumber}`,
+      `ID: ${targetMsgId}`,
+      `Waktu: ${formatWIB(editTimestamp)}`,
+      result.originalFound ? `Asli: ${rev.originalText || '(kosong)'}` : 'Asli: (tidak tersedia)',
+      rev.previousText && rev.previousText !== rev.originalText ? `Sebelumnya: ${rev.previousText}` : '',
+      `Sekarang: ${rev.currentText || '(kosong)'}`
+    ].filter(Boolean);
+
+    await this.sendText({ chatJid: target, text: lines.join('\n') }).catch(() => {});
+  }
+
+  async downloadAndCacheMedia(msg, details) {
+    const mod = await this.loadBaileys();
+    const downloadMediaMessage = mod.downloadMediaMessage;
+    if (typeof downloadMediaMessage !== 'function') {
+      throw new Error('downloadMediaMessage tidak tersedia pada modul Baileys');
+    }
+
+    const mediaId = randomId(12);
+    const ext = extFromMime(details.mimeType);
+    const targetPath = safeCachePath(this.cacheDir, `${mediaId}${ext}`);
+    const tmpPath = safeCachePath(this.cacheDir, `${mediaId}${ext}.tmp`);
+
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const buffer = await downloadMediaMessage(
+          msg,
+          'buffer',
+          {},
+          {
+            logger: this.logger,
+            reuploadRequest: this.sock?.updateMediaMessage
+          }
+        );
+        if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+          throw new Error('buffer media kosong (0 bytes)');
+        }
+        fs.writeFileSync(tmpPath, buffer);
+        fs.renameSync(tmpPath, targetPath);
+        const sizeBytes = validateMediaFile(targetPath, details.sizeBytes || 0);
+        this.store.pruneCacheFiles?.();
+        return { mediaId, path: targetPath, sizeBytes };
+      } catch (err) {
+        lastErr = err;
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore
+        }
+        if (attempt < 2) await sleep(500);
+      }
+    }
+    throw lastErr || new Error('gagal mengunduh media');
+  }
+
+  ensureConnected() {
+    if (!this.sock || !this.connected) {
+      throw new Error('WhatsApp belum terhubung');
+    }
+  }
+
+  async react({ chatJid, senderJid = '', messageId = '', emoji = '', typing = undefined }) {
+    this.ensureConnected();
+    const target = normalizeUserJid(chatJid);
+    if (!target) {
+      throw new Error('chatJid wajib diisi');
+    }
+    if (typeof typing === 'boolean') {
+      await this.sock.sendPresenceUpdate(typing ? 'composing' : 'paused', target).catch(() => {});
+    }
+    if (String(messageId || '').trim()) {
+      await this.sock.sendMessage(target, {
+        react: {
+          text: emoji,
+          key: {
+            remoteJid: target,
+            id: messageId,
+            participant: senderJid || undefined
+          }
+        }
+      });
+    }
+    return { ok: true };
+  }
+
+  buildQuotedOption(chatJid, quotedId) {
+    if (!quotedId) return undefined;
+    return {
+      quoted: {
+        key: { remoteJid: chatJid, id: quotedId },
+        message: { conversation: this.store.getMessage(quotedId)?.text || '' }
+      }
+    };
+  }
+
+  async sendText({ chatJid, text, quotedId = '' }) {
+    this.ensureConnected();
+    const target = normalizeUserJid(chatJid);
+    if (!target) throw new Error('chatJid wajib diisi');
+    await this.sock.sendMessage(target, { text: String(text || '') }, this.buildQuotedOption(target, quotedId));
+    return { ok: true };
+  }
+
+  async sendSticker({
+    chatJid,
+    webpBase64,
+    quotedId = '',
+    audioBase64 = '',
+    audioMimeType = 'audio/ogg; codecs=opus',
+    audioSeconds = 0
+  }) {
+    this.ensureConnected();
+    const target = normalizeUserJid(chatJid);
+    if (!target || !webpBase64) throw new Error('chatJid dan webpBase64 wajib diisi');
+
+    const stickerBuf = Buffer.from(webpBase64, 'base64');
+    if (stickerBuf.length === 0) throw new Error('data sticker kosong');
+
+    await this.sock.sendMessage(
+      target,
+      { sticker: stickerBuf },
+      this.buildQuotedOption(target, quotedId)
+    );
+
+    let audioBytes = 0;
+    let soundSticker = false;
+    if (audioBase64) {
+      const audioBuf = Buffer.from(audioBase64, 'base64');
+      if (audioBuf.length > 0) {
+        audioBytes = audioBuf.length;
+        soundSticker = true;
+        await this.sock.sendMessage(
+          target,
+          {
+            audio: audioBuf,
+            mimetype: audioMimeType || 'audio/ogg; codecs=opus',
+            ptt: true,
+            seconds: Number(audioSeconds) || undefined
+          },
+          this.buildQuotedOption(target, quotedId)
+        );
+      }
+    }
+
+    return {
+      ok: true,
+      target,
+      bytes: stickerBuf.length,
+      ...(audioBytes > 0 ? { audioBytes } : {}),
+      soundSticker
+    };
+  }
+
+  async sendMedia({ chatJid, mimeType = 'application/octet-stream', base64, caption = '', fileName = '', quotedId = '', isPtt = false }) {
+    this.ensureConnected();
+    const target = normalizeUserJid(chatJid);
+    if (!target || !base64) throw new Error('chatJid dan base64 wajib diisi');
+
+    const buf = Buffer.from(base64, 'base64');
+    if (buf.length === 0) throw new Error('data media kosong');
+
+    const mime = String(mimeType).toLowerCase();
+    let payload;
+    if (mime.startsWith('image/')) {
+      payload = { image: buf, caption, mimetype: mimeType };
+    } else if (mime.startsWith('video/')) {
+      payload = { video: buf, caption, mimetype: mimeType };
+    } else if (mime.startsWith('audio/')) {
+      payload = { audio: buf, mimetype: mimeType, ptt: Boolean(isPtt) };
+    } else {
+      payload = {
+        document: buf,
+        mimetype: mimeType,
+        fileName: fileName || `file${extFromMime(mimeType)}`,
+        caption
+      };
+    }
+
+    await this.sock.sendMessage(target, payload, this.buildQuotedOption(target, quotedId));
+    return {
+      ok: true,
+      target,
+      bytes: buf.length
+    };
+  }
+
+  async groupAction({ action = '', groupJid = '', targets = [], value = '' }) {
+    this.ensureConnected();
+    const group = normalizeUserJid(groupJid);
+    if (!group) throw new Error('groupJid wajib diisi');
+    const cleanTargets = (Array.isArray(targets) ? targets : []).map(normalizeUserJid).filter(Boolean);
+    const act = String(action || '').trim().toLowerCase();
+
+    switch (act) {
+      case 'add':
+      case 'remove':
+      case 'promote':
+      case 'demote':
+        await this.sock.groupParticipantsUpdate(group, cleanTargets, act);
+        break;
+      case 'subject':
+      case 'rename':
+        await this.sock.groupUpdateSubject(group, String(value || ''));
+        break;
+      case 'description':
+      case 'desc':
+        await this.sock.groupUpdateDescription(group, String(value || ''));
+        break;
+      case 'lock':
+      case 'announce':
+        await this.sock.groupSettingUpdate(group, 'announcement');
+        break;
+      case 'unlock':
+      case 'not_announcement':
+        await this.sock.groupSettingUpdate(group, 'not_announcement');
+        break;
+      case 'leave':
+        await this.sock.groupLeave(group);
+        break;
+      default:
+        throw new Error(`aksi grup tidak didukung: ${act}`);
+    }
+    return { ok: true };
+  }
+
+  async shutdown() {
+    this.shuttingDown = true;
+    await this.disconnect();
+  }
+}
