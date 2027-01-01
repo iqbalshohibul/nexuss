@@ -1,0 +1,18 @@
+<resources>
+    <string name="app_name">NEXUS Bot</string>
+    <string name="notification_channel_name">NEXUS Bot Service</string>
+    <string name="notification_channel_desc">Menjaga koneksi WhatsApp Multi-Device dan worker antrean tetap aktif</string>
+    <string name="notification_title">NEXUS WhatsApp Bot</string>
+    <string name="cd_app_logo">Logo NEXUS Bot</string>
+    <string name="cd_open_menu">Buka menu navigasi</string>
+    <string name="cd_navigate_back">Kembali</string>
+    <string name="cd_hero_banner">Banner NEXUS Bot</string>
+    <string name="cd_pairing_banner">Ilustrasi pairing nomor telepon WhatsApp</string>
+    <string name="cd_sticker_banner">Ilustrasi studio stiker WebP</string>
+    <string name="cd_copy_code">Salin kode pairing</string>
+    <string name="cd_toggle_secret">Tampilkan atau sembunyikan kunci</string>
+    <string name="cd_clear_logs">Bersihkan log</string>
+    <string name="cd_refresh">Segarkan data</string>
+    <string name="cd_pick_image">Pilih gambar dari galeri</string>
+    <string name="cd_pick_video">Pilih video dari galeri</string>
+</resources>

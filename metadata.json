@@ -1,0 +1,6 @@
+{
+  "name": "NEXUS Bot",
+  "description": "WhatsApp Multi-Device bot controller with phone-number pairing, Anti-Delete, ViewOnce manager, Adaptive FPS animated WebP Sticker Engine, AI assistant, and companion Go backend.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
