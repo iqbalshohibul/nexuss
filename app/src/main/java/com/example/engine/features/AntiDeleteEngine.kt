@@ -199,8 +199,9 @@ class AntiDeleteEngine(
 
         // Handle encrypted-edit notices honestly without polluting revision history
         if (event.processingStatus.equals("ENCRYPTED_UNAVAILABLE", ignoreCase = true)) {
-            repo.log("WARN", "AntiEdit", "[ANTI-EDIT] Edit terenkripsi tanpa plaintext (id=$messageId, sumber=$sourceLabel).")
-            return "ANTI EDIT DETECTED\nPengirim: $labeledSender\nChat: $sourceLabel\nStatus: Konten edit terenkripsi oleh WhatsApp pada sesi tertaut."
+            val detail = event.failureReason.ifBlank { event.reason }.ifBlank { "message secret tidak tersedia pada sesi tertaut" }
+            repo.log("WARN", "AntiEdit", "[ANTI-EDIT] Gagal mendekripsi edit (id=$messageId, sumber=$sourceLabel, alasan=$detail).")
+            return "ANTI EDIT DETECTED\nPengirim: $labeledSender\nChat: $sourceLabel\nStatus: Edit terenkripsi gagal didekripsi ($detail)."
         }
 
         val fallbackOriginal = event.originalText.ifBlank { event.text }.trim()

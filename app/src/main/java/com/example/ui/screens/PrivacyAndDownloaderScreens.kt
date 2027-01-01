@@ -229,9 +229,13 @@ fun ViewOnceSettingsScreen(viewModel: NexusViewModel) {
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    "Auto-Peek & .peek (pola Al-Jin): ViewOnce yang terdekripsi / lolos PDO resend otomatis diteruskan ke " +
-                        (if (s.viewOnceTargetJid.equals("chat", true)) "Chat Asal" else targetJid.ifBlank { selfJid.ifBlank { "WA Tertaut (Owner DM)" } }) +
-                        ". Perintah WA: reply ViewOnce dengan .peek, atau .peek auto on|off, .peek dest owner|chat, .peek watch on|off.",
+                    "Auto-Peek & .peek (.vv/.viewonce): ViewOnce yang terdekripsi / lolos PDO resend otomatis diteruskan ke " +
+                        (when {
+                            s.viewOnceTargetJid.equals("both", true) -> "Owner DM & Chat Asal"
+                            s.viewOnceTargetJid.equals("chat", true) || s.viewOnceTargetJid.equals("same", true) -> "Chat Asal"
+                            else -> targetJid.ifBlank { selfJid.ifBlank { "WA Tertaut (Owner DM)" } }
+                        }) +
+                        ". Perintah WA: reply ViewOnce dengan .peek/.vv, .peek auto on|off, .peek dest owner|same|both, .peek watch on|off, atau .ghost edit on|off.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                     modifier = Modifier.padding(14.dp)
@@ -252,14 +256,20 @@ fun ViewOnceSettingsScreen(viewModel: NexusViewModel) {
                     FilterChip(
                         selected = s.viewOnceTargetJid.isBlank() || s.viewOnceTargetJid.equals("owner", true),
                         onClick = { targetJid = ""; viewModel.updateSetting("viewOnceTargetJid", "") },
-                        label = { Text("Dest: Owner DM") },
+                        label = { Text("Owner DM", maxLines = 1) },
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                     )
                     FilterChip(
-                        selected = s.viewOnceTargetJid.equals("chat", true),
+                        selected = s.viewOnceTargetJid.equals("chat", true) || s.viewOnceTargetJid.equals("same", true),
                         onClick = { targetJid = "chat"; viewModel.updateSetting("viewOnceTargetJid", "chat") },
-                        label = { Text("Dest: Chat Asal") },
+                        label = { Text("Chat Asal", maxLines = 1) },
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                    )
+                    FilterChip(
+                        selected = s.viewOnceTargetJid.equals("both", true),
+                        onClick = { targetJid = "both"; viewModel.updateSetting("viewOnceTargetJid", "both") },
+                        label = { Text("Keduanya", maxLines = 1) },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("viewonce_dest_both_chip")
                     )
                 }
                 Spacer(Modifier.height(8.dp))
@@ -269,7 +279,7 @@ fun ViewOnceSettingsScreen(viewModel: NexusViewModel) {
                         targetJid = it
                         viewModel.updateSetting("viewOnceTargetJid", it.trim())
                     },
-                    label = { Text("Tujuan Media (Kosong = Owner DM, 'chat' = Chat Asal)") },
+                    label = { Text("Tujuan Media (Kosong=Owner, 'chat'=Asal, 'both'=Keduanya)") },
                     placeholder = { Text(selfJid.ifBlank { "6281234567890@s.whatsapp.net" }) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()

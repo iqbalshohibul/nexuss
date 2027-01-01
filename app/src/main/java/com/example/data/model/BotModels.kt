@@ -173,9 +173,10 @@ object CommandCatalog {
         CommandDefinition("ttp", listOf("attp"), "Sticker", "Buat sticker teks tajam dengan outline", ".ttp Halo Dunia"),
         CommandDefinition("meme", emptyList(), "Sticker", "Tambahkan teks atas|bawah ke foto jadi sticker", ".meme Atas|Bawah"),
         // Privacy / Recovery
-        CommandDefinition("ghost", emptyList(), "Anti-Delete", "Lihat pesan terhapus terakhir yang tercatat (WIB)", ".ghost", requiresBackend = true),
+        CommandDefinition("ghost", emptyList(), "Anti-Delete", "Lihat pesan terhapus terakhir (WIB) atau atur Anti-Delete / Anti-Edit", ".ghost [on|off|edit on|off]", requiresBackend = true),
         CommandDefinition("antiedit", listOf("editlog", "lastedited"), "Anti-Edit", "Pantau revisi pesan diedit (Asli, Sebelumnya, Baru) & atur on|off", ".antiedit | .antiedit on|off", requiresBackend = true),
-        CommandDefinition("peek", emptyList(), "ViewOnce", "Peek pesan/ViewOnce, pencarian cache, riwayat & kontrol auto", ".peek [help|status|id|from|search|chat|deleted|viewonce|last|auto on|off]", requiresBackend = true),
+        CommandDefinition("peek", listOf("vv", "viewonce"), "ViewOnce", "Peek pesan/ViewOnce, pencarian cache, riwayat & kontrol auto", ".peek [help|status|id|from|search|chat|deleted|viewonce|last|auto on|off|dest owner|same|both]", requiresBackend = true),
+        CommandDefinition("logging", emptyList(), "Anti-Delete", "Atur filter log Anti-Delete (semua, mati, atau hanya chat tertentu)", ".logging [on|off|only <here|jid>|ignore <here|jid>|clear]", requiresBackend = true),
         CommandDefinition("lurk", emptyList(), "Anti-Delete", "Ringkasan statistik pesan terhapus & diedit", ".lurk"),
         // Downloader
         CommandDefinition("dl", emptyList(), "Downloader", "Deteksi otomatis platform & unduh URL media", ".dl <url>"),

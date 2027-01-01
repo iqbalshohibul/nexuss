@@ -86,6 +86,13 @@ class CommandRouter(
                 }
 
                 if (!content.startsWith(settings.prefix)) {
+                    // Contextual quick-reply shortcuts when replying to a bot ghost/peek status message (Al-Jin router.js parity)
+                    if (!looksLikeBotReply(content) && event.quotedText.isNotBlank()) {
+                        val shortcutCmd = resolveQuickReplyShortcut(content, event.quotedText, settings.prefix)
+                        if (shortcutCmd != null) {
+                            return routeCommand(event, shortcutCmd)
+                        }
+                    }
                     // Auto-sticker trigger for incoming media when enabled
                     if (settings.stickerEnabled && settings.autoSticker && !event.isFromMe &&
                         event.messageType in setOf("IMAGE", "VIDEO") && event.mediaId.isNotBlank()
@@ -101,9 +108,36 @@ class CommandRouter(
         }
     }
 
+    private fun resolveQuickReplyShortcut(replyText: String, quotedText: String, prefix: String): String? {
+        val clean = replyText.trim().lowercase().replace(Regex("\\s+"), " ")
+        val quotedLower = quotedText.lowercase()
+        val isGhostContext = quotedLower.contains("ghost") ||
+            quotedLower.contains("anti-edit") ||
+            quotedLower.contains("anti edit") ||
+            quotedLower.contains("antiedit")
+        val isPeekContext = quotedLower.contains("peek") || quotedLower.contains("viewonce")
+
+        if (isGhostContext) {
+            return when (clean) {
+                "on", "off" -> "${prefix}ghost $clean"
+                "edit on", "edit off" -> "${prefix}ghost $clean"
+                else -> null
+            }
+        }
+        if (isPeekContext) {
+            return when (clean) {
+                "auto on", "auto off" -> "${prefix}peek $clean"
+                "watch on", "watch off" -> "${prefix}peek $clean"
+                "dest owner", "dest same", "dest chat", "dest both" -> "${prefix}peek $clean"
+                else -> null
+            }
+        }
+        return null
+    }
+
     private fun looksLikeBotReply(text: String): Boolean {
         val prefixes = listOf(
-            "[ANTI-DELETE]", "[ANTI-EDIT]", "ANTI EDIT DETECTED", "[PEEK]", "[VIEWONCE]", "[PEEK VIEWONCE]", "[MODERATION]",
+            "[ANTI-DELETE]", "[ANTI-EDIT]", "ANTI EDIT DETECTED", "[PEEK]", "[PEEK QUOTED]", "[VIEWONCE]", "[PEEK VIEWONCE]", "[MODERATION]",
             "*NEXUS WHATSAPP BOT*", "Pong! Latensi", "Status WA:",
             "Auto-Sticker", "Uptime bot:", "Bot: ON", "Bot: OFF",
             "Sticker dikirim", "Gagal membuat stiker", "Kirim foto/video dengan caption"
@@ -132,12 +166,19 @@ class CommandRouter(
         }
 
         // Enforce module toggles persisted in SQLite (allow explicit toggle/status subcommands)
-        val lowerArgs = args.trim().lowercase()
+        val lowerArgs = args.trim().lowercase().replace(Regex("\\s+"), " ")
         val isAntiEditToggle = def.name == "antiedit" && lowerArgs in setOf("on", "off")
-        val isPeekMetaCmd = def.name == "peek" && (lowerArgs.startsWith("auto ") || lowerArgs in setOf("help", "status"))
+        val isGhostToggle = def.name == "ghost" && lowerArgs in setOf("on", "off", "edit on", "edit off")
+        val isLoggingCmd = def.name == "logging"
+        val isPeekMetaCmd = def.name == "peek" && (
+            lowerArgs.startsWith("auto ") ||
+                lowerArgs.startsWith("dest ") ||
+                lowerArgs.startsWith("watch ") ||
+                lowerArgs in setOf("help", "status")
+            )
         val moduleDisabledMsg = when (def.category) {
             "Sticker" -> if (!settings.stickerEnabled) "Fitur Sticker sedang nonaktif di Pengaturan Fitur." else null
-            "Anti-Delete" -> if (!settings.antiDeleteEnabled) "Fitur Anti-Delete sedang nonaktif." else null
+            "Anti-Delete" -> if (!settings.antiDeleteEnabled && !isGhostToggle && !isLoggingCmd) "Fitur Anti-Delete sedang nonaktif." else null
             "Anti-Edit" -> if (!settings.antiEditEnabled && !isAntiEditToggle) "Fitur Anti-Edit sedang nonaktif. Ketik ${settings.prefix}antiedit on untuk mengaktifkan." else null
             "ViewOnce" -> if (!settings.viewOnceEnabled && !isPeekMetaCmd) "Fitur ViewOnce sedang nonaktif." else null
             "Downloader" -> if (!settings.downloaderEnabled) "Fitur Downloader sedang nonaktif." else null
@@ -228,7 +269,7 @@ class CommandRouter(
                 val owner = settings.ownerNumber.ifBlank { "Belum diatur di Pengaturan Fitur" }
                 Triple(true, "Owner NEXUS Bot: $owner", false)
             }
-            "lurk", "ghost" -> {
+            "lurk" -> {
                 val delCount = repo.deletedMessagesCountFlow.first()
                 val editCount = repo.editedMessagesCountFlow.first()
                 val latest = repo.deletedMessagesFlow.first().firstOrNull()
@@ -239,6 +280,43 @@ class CommandRouter(
                     Triple(true, "Total terhapus: $delCount | Diedit: $editCount\nTerakhir ($waktu): [${latest.messageType}] ${latest.senderName} - ${latest.textContent.ifBlank { latest.caption.ifBlank { "(media)" } }}", false)
                 }
             }
+            "ghost" -> {
+                val norm = args.trim().lowercase().replace(Regex("\\s+"), " ")
+                when (norm) {
+                    "on", "off" -> {
+                        val enable = norm == "on"
+                        repo.updateSetting("antiDeleteEnabled", enable.toString())
+                        backend.syncConfigToBackend()
+                        Triple(true, "Ghost (Anti-Delete) diatur ke ${onOff(enable)}.", false)
+                    }
+                    "edit on", "edit off" -> {
+                        val enable = norm == "edit on"
+                        repo.updateSetting("antiEditEnabled", enable.toString())
+                        backend.syncConfigToBackend()
+                        Triple(true, "Ghost Anti-Edit diatur ke ${onOff(enable)}.", false)
+                    }
+                    else -> {
+                        val delCount = repo.deletedMessagesCountFlow.first()
+                        val editCount = repo.editedMessagesCountFlow.first()
+                        val latest = repo.deletedMessagesFlow.first().firstOrNull()
+                        if (latest == null) {
+                            Triple(
+                                true,
+                                "Ghost Status: Anti-Delete ${onOff(settings.antiDeleteEnabled)} | Anti-Edit ${onOff(settings.antiEditEnabled)}\nBelum ada pesan terhapus (Total terhapus: $delCount | Diedit: $editCount).",
+                                false
+                            )
+                        } else {
+                            val waktu = WibTime.formatDateTime(latest.deletedAt ?: latest.timestamp)
+                            Triple(
+                                true,
+                                "Ghost Status: Anti-Delete ${onOff(settings.antiDeleteEnabled)} | Anti-Edit ${onOff(settings.antiEditEnabled)}\nTotal terhapus: $delCount | Diedit: $editCount\nTerakhir ($waktu): [${latest.messageType}] ${latest.senderName} - ${latest.textContent.ifBlank { latest.caption.ifBlank { "(media)" } }}",
+                                false
+                            )
+                        }
+                    }
+                }
+            }
+            "logging" -> handleLoggingCommand(args, event, settings)
             "antiedit" -> {
                 val sub = args.trim().lowercase()
                 when (sub) {
@@ -572,8 +650,9 @@ class CommandRouter(
                     append("${p}peek viewonce — Daftar event ViewOnce terbaru\n")
                     append("${p}peek last — Ambil ViewOnce/media terakhir dari cache\n")
                     append("${p}peek auto on|off — Aktif/nonaktifkan Auto-Peek\n")
-                    append("${p}peek dest owner|chat — Atur tujuan kirim ViewOnce\n")
-                    append("${p}peek watch on|off — Aktif/nonaktifkan cache media ViewOnce")
+                    append("${p}peek dest owner|same|both — Atur tujuan kirim ViewOnce\n")
+                    append("${p}peek watch on|off — Aktif/nonaktifkan cache media ViewOnce\n")
+                    append("Alias: ${p}vv, ${p}viewonce")
                 }
                 return Triple(true, help, false)
             }
@@ -716,12 +795,17 @@ class CommandRouter(
             "dest" -> {
                 val destVal = when (valArg) {
                     "owner", "self", "dm" -> ""
-                    "chat", "here" -> "chat"
-                    else -> return Triple(false, "Gunakan: ${p}peek dest owner | chat", false)
+                    "chat", "same", "here" -> "chat"
+                    "both", "keduanya" -> "both"
+                    else -> return Triple(false, "Gunakan: ${p}peek dest owner | same | both", false)
                 }
                 repo.updateSetting("viewOnceTargetJid", destVal)
                 backend.syncConfigToBackend()
-                val label = if (destVal == "chat") "Chat Asal" else "Nomor WA Tertaut (Owner DM)"
+                val label = when (destVal) {
+                    "chat" -> "Chat Asal (Same)"
+                    "both" -> "Keduanya (Owner DM & Chat Asal)"
+                    else -> "Nomor WA Tertaut (Owner DM)"
+                }
                 return Triple(true, "Tujuan ViewOnce diatur ke: $label.", false)
             }
             "watch" -> {
@@ -799,12 +883,7 @@ class CommandRouter(
                     if (!ok || !tmpFile.exists() || tmpFile.length() == 0L) {
                         return Triple(false, "Gagal mengunduh media ViewOnce terakhir dari cache backend.", false)
                     }
-                    val target = when {
-                        settings.viewOnceTargetJid.equals("chat", ignoreCase = true) -> event.chatJid
-                        settings.viewOnceTargetJid.isBlank() || settings.viewOnceTargetJid.equals("owner", ignoreCase = true) ->
-                            backend.resolveSelfJid().ifBlank { "self" }
-                        else -> settings.viewOnceTargetJid
-                    }
+                    val targets = resolvePeekTargets(settings.viewOnceTargetJid, event.chatJid)
                     val wibTime = WibTime.formatDateTime(ts)
                     val caption = buildString {
                         append("[PEEK VIEWONCE • CACHE]\n")
@@ -813,20 +892,31 @@ class CommandRouter(
                         append("Waktu: $wibTime")
                         if (captionText.isNotBlank()) append("\nCaption: $captionText")
                     }
-                    val sameChat = target == event.chatJid ||
-                        (target.substringBefore("@").isNotBlank() && target.substringBefore("@") == event.chatJid.substringBefore("@"))
-                    val res = backend.sendMediaFile(
-                        chatJid = target,
-                        file = tmpFile,
-                        mimeType = mime,
-                        caption = caption,
-                        fileName = "peek_viewonce.$ext",
-                        quotedId = if (sameChat) event.messageId else null
-                    )
-                    return if (res.ok) {
-                        Triple(true, "Media ViewOnce cache ($wibTime) berhasil diambil & dikirim ke ${if (sameChat) "chat ini" else "WA tertaut"}.", sameChat)
+                    var sentAny = false
+                    var sentToOrigin = false
+                    var lastErr = ""
+                    for (target in targets) {
+                        val sameChat = isSameChat(target, event.chatJid)
+                        val res = backend.sendMediaFile(
+                            chatJid = target,
+                            file = tmpFile,
+                            mimeType = mime,
+                            caption = caption,
+                            fileName = "peek_viewonce.$ext",
+                            quotedId = if (sameChat) event.messageId else null
+                        )
+                        if (res.ok) {
+                            sentAny = true
+                            if (sameChat) sentToOrigin = true
+                        } else {
+                            lastErr = res.message
+                        }
+                    }
+                    return if (sentAny) {
+                        val destDesc = formatPeekDestSummary(settings.viewOnceTargetJid)
+                        Triple(true, "Media ViewOnce cache ($wibTime) berhasil diambil & dikirim ke $destDesc.", sentToOrigin)
                     } else {
-                        Triple(false, "Gagal mengirim media cache ViewOnce: ${res.message}", false)
+                        Triple(false, "Gagal mengirim media cache ViewOnce: $lastErr", false)
                     }
                 } finally {
                     tmpFile.delete()
@@ -878,12 +968,7 @@ class CommandRouter(
                     }
                     return Triple(false, detail, false)
                 }
-                val target = when {
-                    settings.viewOnceTargetJid.equals("chat", ignoreCase = true) -> event.chatJid
-                    settings.viewOnceTargetJid.isBlank() || settings.viewOnceTargetJid.equals("owner", ignoreCase = true) ->
-                        backend.resolveSelfJid().ifBlank { "self" }
-                    else -> settings.viewOnceTargetJid
-                }
+                val targets = resolvePeekTargets(settings.viewOnceTargetJid, event.chatJid)
                 val wibTime = WibTime.formatDateTime(event.timestamp)
                 val caption = buildString {
                     append("[PEEK VIEWONCE]\n")
@@ -892,20 +977,31 @@ class CommandRouter(
                     append("Waktu: $wibTime")
                     if (event.quotedText.isNotBlank()) append("\nCaption: ${event.quotedText}")
                 }
-                val sameChat = target == event.chatJid ||
-                    (target.substringBefore("@").isNotBlank() && target.substringBefore("@") == event.chatJid.substringBefore("@"))
-                val res = backend.sendMediaFile(
-                    chatJid = target,
-                    file = tmpFile,
-                    mimeType = mime,
-                    caption = caption,
-                    fileName = "peek_viewonce.$ext",
-                    quotedId = if (sameChat) event.messageId else null
-                )
-                return if (res.ok) {
-                    Triple(true, "Media ViewOnce berhasil di-peek ($wibTime) dan dikirim ke ${if (sameChat) "chat ini" else "WA tertaut ($target)"}.", sameChat)
+                var sentAny = false
+                var sentToOrigin = false
+                var lastErr = ""
+                for (target in targets) {
+                    val sameChat = isSameChat(target, event.chatJid)
+                    val res = backend.sendMediaFile(
+                        chatJid = target,
+                        file = tmpFile,
+                        mimeType = mime,
+                        caption = caption,
+                        fileName = "peek_viewonce.$ext",
+                        quotedId = if (sameChat) event.messageId else null
+                    )
+                    if (res.ok) {
+                        sentAny = true
+                        if (sameChat) sentToOrigin = true
+                    } else {
+                        lastErr = res.message
+                    }
+                }
+                return if (sentAny) {
+                    val destDesc = formatPeekDestSummary(settings.viewOnceTargetJid)
+                    Triple(true, "Media ViewOnce berhasil di-peek ($wibTime) dan dikirim ke $destDesc.", sentToOrigin)
                 } else {
-                    Triple(false, "Gagal mengirim hasil peek: ${res.message}", false)
+                    Triple(false, "Gagal mengirim hasil peek: $lastErr", false)
                 }
             } finally {
                 tmpFile.delete()
@@ -914,7 +1010,7 @@ class CommandRouter(
 
         val records = repo.viewOnceFlow.first()
         val latest = records.firstOrNull()
-        val destLabel = if (settings.viewOnceTargetJid.equals("chat", true)) "Chat Asal" else "Owner DM (Self)"
+        val destLabel = formatPeekDestSummary(settings.viewOnceTargetJid)
         val msg = buildString {
             append("*PEEK / VIEWONCE STATUS*\n")
             append("Waktu: ${WibTime.formatDateTime()}\n")
@@ -925,9 +1021,125 @@ class CommandRouter(
                 val cacheTag = if (!latest.localPath.isNullOrBlank()) " • Cache OK" else ""
                 append("Terakhir (${WibTime.formatDateTime(latest.timestamp)}): [${latest.mediaType}] ${latest.senderName} (${latest.status}$cacheTag)\n${latest.note}\n")
             }
-            append("\nPerintah: ${settings.prefix}peek help | status | id <id> | from <nama> | search <kata> | chat | deleted | viewonce | last | auto on|off | dest owner|chat | watch on|off")
+            append("\nPerintah: ${settings.prefix}peek help | status | id <id> | from <nama> | search <kata> | chat | deleted | viewonce | last | auto on|off | dest owner|same|both | watch on|off")
         }
         return Triple(true, msg, false)
+    }
+
+    private fun resolvePeekTargets(configured: String, originChatJid: String): List<String> {
+        val self = backend.resolveSelfJid().ifBlank { "self" }
+        val normalized = configured.trim()
+        return when {
+            normalized.equals("both", ignoreCase = true) -> {
+                val list = mutableListOf(self)
+                if (originChatJid.isNotBlank() && !isSameChat(self, originChatJid)) {
+                    list.add(originChatJid)
+                }
+                list
+            }
+            normalized.equals("chat", ignoreCase = true) || normalized.equals("same", ignoreCase = true) ->
+                listOf(originChatJid.ifBlank { self })
+            normalized.isBlank() || normalized.equals("owner", ignoreCase = true) ->
+                listOf(self)
+            else -> listOf(normalized)
+        }
+    }
+
+    private fun isSameChat(a: String, b: String): Boolean {
+        if (a == b) return true
+        val userA = a.substringBefore("@")
+        val userB = b.substringBefore("@")
+        return userA.isNotBlank() && userA == userB
+    }
+
+    private fun formatPeekDestSummary(configured: String): String = when {
+        configured.equals("both", ignoreCase = true) -> "Keduanya (Owner DM & Chat Asal)"
+        configured.equals("chat", ignoreCase = true) || configured.equals("same", ignoreCase = true) -> "Chat Asal (Same)"
+        configured.isBlank() || configured.equals("owner", ignoreCase = true) -> "Owner DM (Self)"
+        else -> configured
+    }
+
+    private suspend fun handleLoggingCommand(
+        args: String,
+        event: IncomingWaEvent,
+        settings: com.example.data.model.BotSettings
+    ): Triple<Boolean, String, Boolean> {
+        val tokens = args.trim().split(Regex("\\s+"), limit = 2).filter { it.isNotBlank() }
+        val sub = tokens.getOrNull(0).orEmpty().lowercase()
+        val targetArg = tokens.getOrNull(1).orEmpty().trim()
+        val p = settings.prefix
+
+        return when (sub) {
+            "on" -> {
+                repo.updateSetting("antiDeleteEnabled", "true")
+                backend.syncConfigToBackend()
+                Triple(true, "Logging Anti-Delete diaktifkan (ON).", false)
+            }
+            "off" -> {
+                repo.updateSetting("antiDeleteEnabled", "false")
+                backend.syncConfigToBackend()
+                Triple(true, "Logging Anti-Delete dinonaktifkan (OFF).", false)
+            }
+            "only" -> {
+                val targetJid = if (targetArg.isBlank() || targetArg.equals("here", true)) event.chatJid else targetArg
+                if (targetJid.isBlank() || targetJid == "local_console") {
+                    return Triple(false, "Gunakan: ${p}logging only <chatJid>", false)
+                }
+                repo.updateSetting("antiDeleteEnabled", "true")
+                repo.saveAntiDeleteFilter(
+                    com.example.data.local.AntiDeleteFilterEntity(
+                        jid = targetJid,
+                        displayName = if (targetJid == event.chatJid) event.sourceLabel.ifBlank { targetJid } else targetJid,
+                        filterMode = "ALLOW"
+                    )
+                )
+                backend.syncConfigToBackend()
+                Triple(true, "Logging diatur ke mode ONLY: $targetJid ditambahkan ke daftar ALLOW.", false)
+            }
+            "ignore" -> {
+                val targetJid = if (targetArg.isBlank() || targetArg.equals("here", true)) event.chatJid else targetArg
+                if (targetJid.isBlank() || targetJid == "local_console") {
+                    return Triple(false, "Gunakan: ${p}logging ignore <chatJid>", false)
+                }
+                repo.saveAntiDeleteFilter(
+                    com.example.data.local.AntiDeleteFilterEntity(
+                        jid = targetJid,
+                        displayName = if (targetJid == event.chatJid) event.sourceLabel.ifBlank { targetJid } else targetJid,
+                        filterMode = "IGNORE"
+                    )
+                )
+                Triple(true, "Chat $targetJid ditambahkan ke daftar IGNORE logging.", false)
+            }
+            "clear" -> {
+                val filters = repo.antiDeleteFiltersFlow.first()
+                filters.forEach { repo.deleteAntiDeleteFilter(it.jid) }
+                Triple(true, "Semua filter logging dibersihkan (${filters.size} aturan dihapus). Mode kembali ke ALL.", false)
+            }
+            else -> {
+                val filters = repo.antiDeleteFiltersFlow.first()
+                val allowCount = filters.count { it.filterMode == "ALLOW" }
+                val ignoreCount = filters.count { it.filterMode == "IGNORE" }
+                val modeLabel = when {
+                    !settings.antiDeleteEnabled -> "OFF"
+                    allowCount > 0 -> "ONLY ($allowCount ALLOW)"
+                    else -> "ALL"
+                }
+                Triple(
+                    true,
+                    buildString {
+                        append("*[LOGGING] STATUS FILTER*\n")
+                        append("Mode: $modeLabel | Ignore: $ignoreCount chat\n")
+                        if (filters.isNotEmpty()) {
+                            filters.take(8).forEach { f ->
+                                append("• [${f.filterMode}] ${f.displayName} (${f.jid})\n")
+                            }
+                        }
+                        append("Perintah: ${p}logging on|off|only <here|jid>|ignore <here|jid>|clear")
+                    }.trim(),
+                    false
+                )
+            }
+        }
     }
 
     private suspend fun recordAndReturn(

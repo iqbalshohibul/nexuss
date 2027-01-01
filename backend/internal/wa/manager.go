@@ -221,6 +221,10 @@ type Manager struct {
 
 	forwardedMu    sync.Mutex
 	forwardedVOIds map[string]time.Time
+	quotedVOIds    map[string]time.Time
+
+	lidCacheMu sync.RWMutex
+	lidToPN    map[string]string
 
 	pendingVOMu    sync.Mutex
 	pendingVO      map[string]bool
@@ -228,7 +232,7 @@ type Manager struct {
 }
 
 func NewManager(ctx context.Context, dbDSN string, tempDir string) (*Manager, error) {
-	dbLog := waLog.Stdout("WA-DB", "WARN", true)
+	dbLog := waLog.Stdout("WA-DB", "WARN", false)
 
 	db, err := sql.Open("sqlite", dbDSN)
 	if err != nil {
@@ -248,7 +252,7 @@ func NewManager(ctx context.Context, dbDSN string, tempDir string) (*Manager, er
 		return nil, fmt.Errorf("get first device: %w", err)
 	}
 
-	clientLog := waLog.Stdout("WA-Client", "INFO", true)
+	clientLog := waLog.Stdout("WA-Client", "INFO", false)
 	client := whatsmeow.NewClient(deviceStore, clientLog)
 
 	cacheDir := filepath.Join(tempDir, "wa_cache")
@@ -270,6 +274,8 @@ func NewManager(ctx context.Context, dbDSN string, tempDir string) (*Manager, er
 		mediaCache:     make(map[string]cachedMedia, 64),
 		groupNames:     make(map[string]string, 32),
 		forwardedVOIds: make(map[string]time.Time, 32),
+		quotedVOIds:    make(map[string]time.Time, 32),
+		lidToPN:        make(map[string]string, 64),
 		pendingVO:      make(map[string]bool, 32),
 		requestedVOIds: make(map[string]time.Time, 32),
 	}
@@ -1137,9 +1143,34 @@ func unwrapMessage(root *waE2E.Message) (*waE2E.Message, bool) {
 			cur = dwc.GetMessage()
 			continue
 		}
+		if acm := cur.GetAssociatedChildMessage(); acm != nil && acm.GetMessage() != nil {
+			cur = acm.GetMessage()
+			continue
+		}
 		break
 	}
 	return cur, isVO
+}
+
+func formatPollCreationText(poll *waE2E.PollCreationMessage) string {
+	if poll == nil {
+		return ""
+	}
+	name := strings.TrimSpace(poll.GetName())
+	var sb strings.Builder
+	sb.WriteString("📊 Poll")
+	if name != "" {
+		sb.WriteString(": ")
+		sb.WriteString(name)
+	}
+	for _, opt := range poll.GetOptions() {
+		optName := strings.TrimSpace(opt.GetOptionName())
+		if optName != "" {
+			sb.WriteString("\n• ")
+			sb.WriteString(optName)
+		}
+	}
+	return sb.String()
 }
 
 func extractMessageDetails(msg *waE2E.Message) extractedMedia {
@@ -1256,8 +1287,113 @@ func extractMessageDetails(msg *waE2E.Message) extractedMedia {
 		if res.hasURL || res.hasDirectPath {
 			res.downloadable = doc
 		}
+	case msg.GetPollCreationMessage() != nil || msg.GetPollCreationMessageV2() != nil || msg.GetPollCreationMessageV3() != nil:
+		poll := msg.GetPollCreationMessage()
+		if poll == nil {
+			poll = msg.GetPollCreationMessageV2()
+		}
+		if poll == nil {
+			poll = msg.GetPollCreationMessageV3()
+		}
+		res.msgType = "POLL"
+		res.text = formatPollCreationText(poll)
+		res.ctxInfo = poll.GetContextInfo()
 	}
 	return res
+}
+
+func (m *Manager) resolveCanonicalJID(ctx context.Context, jid, alt types.JID) types.JID {
+	if jid.IsEmpty() {
+		return alt
+	}
+	if jid.Server == types.DefaultUserServer {
+		return jid
+	}
+	if !alt.IsEmpty() && alt.Server == types.DefaultUserServer {
+		m.cacheLIDMapping(jid, alt)
+		return alt
+	}
+	if jid.Server == types.HiddenUserServer {
+		key := jid.ToNonAD().String()
+		m.lidCacheMu.RLock()
+		if cached, ok := m.lidToPN[key]; ok {
+			m.lidCacheMu.RUnlock()
+			if parsed, err := types.ParseJID(cached); err == nil {
+				return parsed
+			}
+		} else {
+			m.lidCacheMu.RUnlock()
+		}
+		if m.client != nil && m.client.Store != nil && m.client.Store.LIDs != nil {
+			lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			pn, err := m.client.Store.LIDs.GetPNForLID(lookupCtx, jid.ToNonAD())
+			cancel()
+			if err == nil && !pn.IsEmpty() {
+				m.cacheLIDMapping(jid, pn)
+				return pn
+			}
+		}
+	}
+	return jid
+}
+
+func (m *Manager) cacheLIDMapping(lid, pn types.JID) {
+	if lid.IsEmpty() || pn.IsEmpty() {
+		return
+	}
+	m.lidCacheMu.Lock()
+	if m.lidToPN == nil {
+		m.lidToPN = make(map[string]string, 64)
+	}
+	if len(m.lidToPN) > 512 {
+		m.lidToPN = make(map[string]string, 64)
+	}
+	m.lidToPN[lid.ToNonAD().String()] = pn.ToNonAD().String()
+	m.lidCacheMu.Unlock()
+}
+
+func (m *Manager) isSelfChatJID(chat, alt types.JID) bool {
+	if m.client == nil || m.client.Store == nil || m.client.Store.ID == nil {
+		return false
+	}
+	selfUser := m.client.Store.ID.User
+	if selfUser == "" {
+		return false
+	}
+	if chat.User == selfUser {
+		return true
+	}
+	if !alt.IsEmpty() && alt.User == selfUser {
+		return true
+	}
+	resolved := m.resolveCanonicalJID(context.Background(), chat, alt)
+	return resolved.User == selfUser
+}
+
+func (m *Manager) markQuotedVODedup(stanzaID string) bool {
+	id := strings.TrimSpace(stanzaID)
+	if id == "" {
+		return false
+	}
+	now := time.Now()
+	m.forwardedMu.Lock()
+	defer m.forwardedMu.Unlock()
+	if m.quotedVOIds == nil {
+		m.quotedVOIds = make(map[string]time.Time, 32)
+	}
+	if prev, ok := m.quotedVOIds[id]; ok && now.Sub(prev) < 10*time.Minute {
+		return false
+	}
+	m.quotedVOIds[id] = now
+	if len(m.quotedVOIds) > 300 {
+		cutoff := now.Add(-15 * time.Minute)
+		for k, t := range m.quotedVOIds {
+			if t.Before(cutoff) {
+				delete(m.quotedVOIds, k)
+			}
+		}
+	}
+	return true
 }
 
 func (m *Manager) resolveSourceLabel(chatJID types.JID, isGroup bool) (label string, isStatus bool) {
@@ -1396,11 +1532,23 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 		}
 	}
 
-	// Notice when WhatsApp sends an encrypted edit payload without plaintext on this linked session
-	if v.Message != nil && v.Message.GetSecretEncryptedMessage() != nil && cfg.AntiEditEnabled {
-		sem := v.Message.GetSecretEncryptedMessage()
-		if sem.GetSecretEncType() == waE2E.SecretEncryptedMessage_MESSAGE_EDIT {
-			log.Printf("[ANTI-EDIT] Secret encrypted edit event detected (target=%s)", sem.GetTargetMessageKey().GetID())
+	// Decrypt SecretEncryptedMessage_MESSAGE_EDIT (used by modern WhatsApp mobile clients for edits)
+	if cfg.AntiEditEnabled {
+		var sem *waE2E.SecretEncryptedMessage
+		if v.Message != nil {
+			sem = v.Message.GetSecretEncryptedMessage()
+		}
+		if sem == nil && innerMsg != nil {
+			sem = innerMsg.GetSecretEncryptedMessage()
+		}
+		if sem == nil && v.RawMessage != nil {
+			sem = v.RawMessage.GetSecretEncryptedMessage()
+		}
+		if sem == nil && rawInner != nil {
+			sem = rawInner.GetSecretEncryptedMessage()
+		}
+		if sem != nil && (sem.GetSecretEncType() == waE2E.SecretEncryptedMessage_MESSAGE_EDIT || sem.GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT) {
+			log.Printf("[ANTI-EDIT] Secret encrypted edit event detected (type=%v, target=%s, chat=%s, isGroup=%v)", sem.GetSecretEncType(), sem.GetTargetMessageKey().GetID(), v.Info.Chat, v.Info.IsGroup)
 			go m.handleSecretEncryptedEdit(cfg, v, sem, now)
 			return
 		}
@@ -1423,7 +1571,11 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 		details.mediaViewOnce || rawDetails.mediaViewOnce ||
 		(wasRequestedVO && details.downloadable != nil)
 
+	resolvedSender := m.resolveCanonicalJID(context.Background(), v.Info.Sender, v.Info.SenderAlt)
 	senderName := strings.TrimSpace(v.Info.PushName)
+	if senderName == "" {
+		senderName = resolvedSender.User
+	}
 	if senderName == "" {
 		senderName = v.Info.Sender.User
 	}
@@ -1453,6 +1605,7 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 		!strings.HasPrefix(cmdText, "[ANTI-EDIT]") &&
 		!strings.HasPrefix(cmdText, "ANTI EDIT DETECTED") &&
 		!strings.HasPrefix(cmdText, "[PEEK]") &&
+		!strings.HasPrefix(cmdText, "[PEEK QUOTED]") &&
 		!strings.HasPrefix(cmdText, "[VIEWONCE]")
 
 	// Extract quoted metadata early so it is also stored in SQLite
@@ -1525,7 +1678,7 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 		m.putCachedMessage(cachedMessage{
 			MessageID:       v.Info.ID,
 			ChatJID:         v.Info.Chat.String(),
-			SenderJID:       v.Info.Sender.String(),
+			SenderJID:       resolvedSender.String(),
 			SenderName:      senderName,
 			SourceLabel:     sourceLabel,
 			MessageType:     details.msgType,
@@ -1593,6 +1746,16 @@ func (m *Manager) dispatchMessageEvent(v *events.Message) {
 				} else {
 					quotedErr = fmt.Sprintf("Unduhan media kutipan gagal (%v)", err)
 					log.Printf("[PEEK] Media unavailable for quoted stanza=%s type=%s err=%v", quotedID, qDetails.msgType, err)
+				}
+			} else if !isCommand && cfg.ViewOnceEnabled && cfg.AutoPeekViewOnce && cfg.ViewOnceSaveMedia &&
+				!v.Info.IsFromMe && !m.isSelfChatJID(v.Info.Chat, v.Info.RecipientAlt) &&
+				qDetails.downloadable != nil && qDetails.hasMediaKey {
+				maxVOBytes := int64(cfg.ViewOnceMaxSizeMb) * 1024 * 1024
+				if maxVOBytes <= 0 {
+					maxVOBytes = 20 * 1024 * 1024
+				}
+				if (qDetails.sizeBytes == 0 || qDetails.sizeBytes <= maxVOBytes) && m.markQuotedVODedup(quotedID) {
+					go m.watchQuotedMedia(cfg, v, quotedID, qDetails, senderName, sourceLabel, isStatus, now)
 				}
 			}
 		}
@@ -1764,15 +1927,127 @@ func (m *Manager) consumeRequestedVO(id string) bool {
 	return false
 }
 
-func (m *Manager) resolveViewOnceDest(cfg BotConfig, originChat types.JID) string {
+func (m *Manager) resolveViewOnceDests(cfg BotConfig, originChat types.JID) []string {
 	target := strings.TrimSpace(cfg.ViewOnceTargetJid)
-	if strings.EqualFold(target, "chat") && !originChat.IsEmpty() {
-		return originChat.String()
+	origin := ""
+	if !originChat.IsEmpty() {
+		origin = originChat.String()
 	}
-	if target == "" || strings.EqualFold(target, "owner") {
+	switch {
+	case strings.EqualFold(target, "both"):
+		dests := []string{"self"}
+		if origin != "" && !m.isSelfChatJID(originChat, types.EmptyJID) {
+			dests = append(dests, origin)
+		}
+		return dests
+	case strings.EqualFold(target, "chat") || strings.EqualFold(target, "same"):
+		if origin != "" {
+			return []string{origin}
+		}
+		return []string{"self"}
+	case target == "" || strings.EqualFold(target, "owner"):
+		return []string{"self"}
+	default:
+		return []string{target}
+	}
+}
+
+func (m *Manager) resolveViewOnceDest(cfg BotConfig, originChat types.JID) string {
+	dests := m.resolveViewOnceDests(cfg, originChat)
+	if len(dests) == 0 {
 		return "self"
 	}
-	return target
+	return dests[0]
+}
+
+func (m *Manager) watchQuotedMedia(cfg BotConfig, v *events.Message, quotedID string, qDetails extractedMedia, senderName, sourceLabel string, isStatus bool, now int64) {
+	if quotedID == "" || qDetails.downloadable == nil || !qDetails.hasMediaKey {
+		return
+	}
+	// Skip if already saved in cache
+	if _, existingPath, _, _, found := m.GetCachedMediaByMessageID(quotedID); found {
+		if _, err := ValidateMediaFile(existingPath, 0); err == nil {
+			return
+		}
+	}
+	id, p, data, err := m.downloadAndCache(qDetails.downloadable, qDetails.mimeType, qDetails.fileName, qDetails.sizeBytes)
+	if err != nil {
+		log.Printf("[PEEK] Quoted passive cache skipped (stanza=%s, type=%s, err=%v)", quotedID, qDetails.msgType, err)
+		return
+	}
+	receivedAt := time.Now().UnixMilli()
+	mediaSize := int64(len(data))
+	isQVO := qDetails.mediaViewOnce
+	m.putCachedMessage(cachedMessage{
+		MessageID:       quotedID,
+		ChatJID:         v.Info.Chat.String(),
+		SenderJID:       v.Info.Sender.String(),
+		SenderName:      senderName,
+		SourceLabel:     sourceLabel,
+		MessageType:     qDetails.msgType,
+		Text:            qDetails.text,
+		Caption:         qDetails.caption,
+		OriginalText:    qDetails.text,
+		OriginalCaption: qDetails.caption,
+		IsGroup:         v.Info.IsGroup,
+		IsStatus:        isStatus,
+		IsViewOnce:      isQVO,
+		IsFromMe:        false,
+		MediaID:         id,
+		MediaPath:       p,
+		MimeType:        qDetails.mimeType,
+		FileName:        qDetails.fileName,
+		SizeBytes:       mediaSize,
+		MediaStatus:     "SAVED",
+		ReceivedAt:      receivedAt,
+		Timestamp:       now,
+	})
+	log.Printf("[PEEK] Quoted media cached passively (stanza=%s, type=%s, mediaId=%s, bytes=%d, vo=%v)", quotedID, qDetails.msgType, id, mediaSize, isQVO)
+
+	if isQVO && cfg.AutoPeekViewOnce {
+		tsStr := formatWIB(now, "02 Jan 15:04:05")
+		caption := fmt.Sprintf("[PEEK QUOTED]\nSumber: %s\nDari: %s\nTipe: %s\nWaktu: %s", sourceLabel, senderName, qDetails.msgType, tsStr)
+		if strings.TrimSpace(qDetails.caption) != "" {
+			caption += "\nCaption: " + strings.TrimSpace(qDetails.caption)
+		}
+		forwarded := false
+		for _, dest := range m.resolveViewOnceDests(cfg, v.Info.Chat) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			sentID, sendErr := m.SendMedia(ctx, dest, data, qDetails.mimeType, caption, qDetails.fileName, "", nil)
+			cancel()
+			if sendErr == nil {
+				m.markForwardedVO(sentID)
+				forwarded = true
+			} else {
+				log.Printf("WARN: [PEEK] Quoted ViewOnce forward failed to %s: %v", dest, sendErr)
+			}
+		}
+		m.broadcast(OutgoingEvent{
+			Type:             "view_once",
+			MessageID:        quotedID,
+			ChatJID:          v.Info.Chat.String(),
+			SenderJID:        v.Info.Sender.String(),
+			SenderName:       senderName,
+			SourceLabel:      sourceLabel,
+			MessageType:      qDetails.msgType,
+			Text:             qDetails.text,
+			Caption:          qDetails.caption,
+			MediaID:          id,
+			MimeType:         qDetails.mimeType,
+			FileName:         qDetails.fileName,
+			IsGroup:          v.Info.IsGroup,
+			IsStatus:         isStatus,
+			IsViewOnce:       true,
+			IsFromMe:         false,
+			AlreadyForwarded: forwarded,
+			MediaSizeBytes:   mediaSize,
+			MediaAvailable:   true,
+			MediaStatus:      "SAVED",
+			ReceivedAt:       receivedAt,
+			SelfJID:          m.SelfJIDString(),
+			Timestamp:        now,
+		})
+	}
 }
 
 func (m *Manager) handleUndecryptableMessage(v *events.UndecryptableMessage) {
@@ -1834,19 +2109,21 @@ func (m *Manager) handleUndecryptableMessage(v *events.UndecryptableMessage) {
 		now = time.Now().UnixMilli()
 	}
 
-	target := m.resolveViewOnceDest(cfg, v.Info.Chat)
+	targets := m.resolveViewOnceDests(cfg, v.Info.Chat)
 	forwardedAlert := false
 	timeStr := formatWIB(now, "02 Jan 15:04:05")
-	reason := "Server WA mengirim <unavailable type='view_once'/> pada sesi tertaut. Buka Koneksi WA -> pilih profil Safari (macOS), Chrome (Android), atau Windows -> Reset Sesi -> pairing ulang agar HP utama meneruskan media ViewOnce."
+	reason := "Server WA mengirim <unavailable type='view_once'/> pada sesi tertaut dan permintaan PDO resend tidak mengembalikan payload media."
 
 	if cfg.AutoPeekViewOnce && cfg.ViewOnceNotify {
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		alert := fmt.Sprintf("[VIEWONCE]\nSumber: %s\nDari: %s (%s)\nWaktu: %s\nStatus: Terkunci oleh WhatsApp (<unavailable type='view_once'/>).\nTips: Gunakan profil Safari (macOS) / Chrome (Android) di Koneksi WA -> Reset Sesi -> pairing ulang, atau reply gelembung dg %speek.",
-			sourceLabel, senderName, v.Info.Sender.User, timeStr, cfg.Prefix)
-		if err := m.SendText(ctx, target, alert, ""); err == nil {
-			forwardedAlert = true
+		alert := fmt.Sprintf("[VIEWONCE]\nSumber: %s\nDari: %s (%s)\nWaktu: %s\nStatus: Media tidak tersedia (<unavailable type='view_once'/>).\nAlasan: Server WhatsApp tidak menyertakan payload media ke sesi tertaut ini dan PDO resend tidak mengembalikan file.",
+			sourceLabel, senderName, v.Info.Sender.User, timeStr)
+		for _, target := range targets {
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			if err := m.SendText(ctx, target, alert, ""); err == nil {
+				forwardedAlert = true
+			}
+			cancel()
 		}
-		cancel()
 	}
 
 	log.Printf("[PEEK] Media unavailable (id=%s, reason=%s)", v.Info.ID, reason)
@@ -1899,7 +2176,7 @@ func (m *Manager) handleViewOnce(cfg BotConfig, v *events.Message, details extra
 	mediaSize := details.sizeBytes
 	mediaAvail := false
 	forwarded := false
-	target := m.resolveViewOnceDest(cfg, v.Info.Chat)
+	targets := m.resolveViewOnceDests(cfg, v.Info.Chat)
 	tsStr := formatWIB(now, "02 Jan 15:04:05")
 
 	// Deduplicate if this ViewOnce message was already downloaded and saved cleanly
@@ -1923,20 +2200,28 @@ func (m *Manager) handleViewOnce(cfg BotConfig, v *events.Message, details extra
 			failureReason = "Payload media tidak disertakan oleh WhatsApp pada sesi tertaut ini."
 			log.Printf("[PEEK] Media unavailable (id=%s, reason=%s)", v.Info.ID, failureReason)
 			if cfg.AutoPeekViewOnce && cfg.ViewOnceNotify {
-				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-				_ = m.SendText(ctx, target, fmt.Sprintf("[PEEK]\nSumber: %s\nDari: %s (%s)\nTipe: %s\nWaktu: %s\nStatus: %s", sourceLabel, senderName, v.Info.Sender.User, details.msgType, tsStr, failureReason), "")
-				cancel()
-				forwarded = true
+				msg := fmt.Sprintf("[PEEK]\nSumber: %s\nDari: %s (%s)\nTipe: %s\nWaktu: %s\nStatus: %s", sourceLabel, senderName, v.Info.Sender.User, details.msgType, tsStr, failureReason)
+				for _, target := range targets {
+					ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+					if err := m.SendText(ctx, target, msg, ""); err == nil {
+						forwarded = true
+					}
+					cancel()
+				}
 			}
 		case details.sizeBytes > maxBytes:
 			mediaStatus = "TOO_LARGE"
 			failureReason = fmt.Sprintf("Ukuran melebihi batas %d MB.", cfg.ViewOnceMaxSizeMb)
 			log.Printf("[PEEK] Media unavailable (id=%s, reason=%s)", v.Info.ID, failureReason)
 			if cfg.AutoPeekViewOnce && cfg.ViewOnceNotify {
-				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-				_ = m.SendText(ctx, target, fmt.Sprintf("[PEEK]\nSumber: %s\nDari: %s (%s)\nTipe: %s\nWaktu: %s\nStatus: %s", sourceLabel, senderName, v.Info.Sender.User, details.msgType, tsStr, failureReason), "")
-				cancel()
-				forwarded = true
+				msg := fmt.Sprintf("[PEEK]\nSumber: %s\nDari: %s (%s)\nTipe: %s\nWaktu: %s\nStatus: %s", sourceLabel, senderName, v.Info.Sender.User, details.msgType, tsStr, failureReason)
+				for _, target := range targets {
+					ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+					if err := m.SendText(ctx, target, msg, ""); err == nil {
+						forwarded = true
+					}
+					cancel()
+				}
 			}
 		case cfg.AutoPeekViewOnce || cfg.ViewOnceSaveMedia:
 			log.Printf("[PEEK] Media download started (id=%s, type=%s)", v.Info.ID, details.msgType)
@@ -1947,10 +2232,14 @@ func (m *Manager) handleViewOnce(cfg BotConfig, v *events.Message, details extra
 				mediaAvail = false
 				log.Printf("[PEEK] Media unavailable (id=%s, type=%s, err=%v)", v.Info.ID, details.msgType, err)
 				if cfg.AutoPeekViewOnce && cfg.ViewOnceNotify {
-					ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-					_ = m.SendText(ctx, target, fmt.Sprintf("[PEEK]\nSumber: %s\nDari: %s (%s)\nTipe: %s\nWaktu: %s\nStatus: Gagal mengunduh media (%v)", sourceLabel, senderName, v.Info.Sender.User, details.msgType, tsStr, err), "")
-					cancel()
-					forwarded = true
+					msg := fmt.Sprintf("[PEEK]\nSumber: %s\nDari: %s (%s)\nTipe: %s\nWaktu: %s\nStatus: Gagal mengunduh media (%v)", sourceLabel, senderName, v.Info.Sender.User, details.msgType, tsStr, err)
+					for _, target := range targets {
+						ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+						if err := m.SendText(ctx, target, msg, ""); err == nil {
+							forwarded = true
+						}
+						cancel()
+					}
 				}
 			} else {
 				mediaID = id
@@ -1965,15 +2254,17 @@ func (m *Manager) handleViewOnce(cfg BotConfig, v *events.Message, details extra
 					if strings.TrimSpace(details.caption) != "" {
 						caption += "\nCaption: " + strings.TrimSpace(details.caption)
 					}
-					ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-					sentID, sendErr := m.SendMedia(ctx, target, data, details.mimeType, caption, details.fileName, "", nil)
-					cancel()
-					if sendErr != nil {
-						log.Printf("ERROR: [PEEK] ViewOnce auto-forward media failed: %v", sendErr)
-					} else {
-						m.markForwardedVO(sentID)
-						forwarded = true
-						log.Printf("[PEEK] ViewOnce media (%s, %d bytes) forwarded to %s (sentID=%s)", details.msgType, len(data), target, sentID)
+					for _, target := range targets {
+						ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+						sentID, sendErr := m.SendMedia(ctx, target, data, details.mimeType, caption, details.fileName, "", nil)
+						cancel()
+						if sendErr != nil {
+							log.Printf("ERROR: [PEEK] ViewOnce auto-forward media failed (target=%s): %v", target, sendErr)
+						} else {
+							m.markForwardedVO(sentID)
+							forwarded = true
+							log.Printf("[PEEK] ViewOnce media (%s, %d bytes) forwarded to %s (sentID=%s)", details.msgType, len(data), target, sentID)
+						}
 					}
 				}
 			}
@@ -2135,7 +2426,12 @@ func (m *Manager) handleMessageEdit(cfg BotConfig, v *events.Message, pm *waE2E.
 	if editedID == "" {
 		return
 	}
+	editInner, _ := unwrapMessage(pm.GetEditedMessage())
+	editDetails := extractMessageDetails(editInner)
+	m.processResolvedMessageEdit(cfg, v, editedID, editDetails.text, editDetails.caption, editDetails.msgType, now)
+}
 
+func (m *Manager) processResolvedMessageEdit(cfg BotConfig, v *events.Message, editedID, rawNewText, rawNewCaption, editMsgType string, now int64) {
 	cm, found := m.getCachedMessage(editedID)
 	if v.Info.IsFromMe || (found && cm.IsFromMe) {
 		return
@@ -2151,10 +2447,8 @@ func (m *Manager) handleMessageEdit(cfg BotConfig, v *events.Message, pm *waE2E.
 		return
 	}
 
-	editInner, _ := unwrapMessage(pm.GetEditedMessage())
-	editDetails := extractMessageDetails(editInner)
-	newText := strings.TrimSpace(editDetails.text)
-	newCaption := strings.TrimSpace(editDetails.caption)
+	newText := strings.TrimSpace(rawNewText)
+	newCaption := strings.TrimSpace(rawNewCaption)
 	newCombined := newText
 	if newCombined == "" {
 		newCombined = newCaption
@@ -2182,8 +2476,8 @@ func (m *Manager) handleMessageEdit(cfg BotConfig, v *events.Message, pm *waE2E.
 
 	msgType := cm.MessageType
 	if msgType == "" || msgType == "TEXT" {
-		if editDetails.msgType != "" && editDetails.msgType != "TEXT" {
-			msgType = editDetails.msgType
+		if editMsgType != "" && editMsgType != "TEXT" {
+			msgType = editMsgType
 		} else if msgType == "" {
 			msgType = "TEXT"
 		}
@@ -2305,6 +2599,55 @@ func (m *Manager) handleSecretEncryptedEdit(cfg BotConfig, v *events.Message, se
 	if !isStatus && !isGroup && !cfg.AntiEditPrivate {
 		return
 	}
+
+	// Attempt legitimate E2EE decryption using whatsmeow's built-in message secret store.
+	if m.client != nil {
+		evtForDecrypt := v
+		if v.Message == nil || v.Message.GetSecretEncryptedMessage() == nil {
+			copied := *v
+			copied.Message = &waE2E.Message{SecretEncryptedMessage: sem}
+			evtForDecrypt = &copied
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		decrypted, err := m.client.DecryptSecretEncryptedMessage(ctx, evtForDecrypt)
+		cancel()
+		if err == nil && decrypted != nil {
+			decInner, _ := unwrapMessage(decrypted)
+			if decInner == nil {
+				decInner = decrypted
+			}
+			// Handle nested ProtocolMessage or EditedMessage if present inside decrypted payload
+			if pm := decInner.GetProtocolMessage(); pm != nil && pm.GetEditedMessage() != nil {
+				decInner, _ = unwrapMessage(pm.GetEditedMessage())
+			} else if decrypted.GetProtocolMessage() != nil && decrypted.GetProtocolMessage().GetEditedMessage() != nil {
+				decInner, _ = unwrapMessage(decrypted.GetProtocolMessage().GetEditedMessage())
+			} else if decInner.GetEditedMessage() != nil && decInner.GetEditedMessage().GetMessage() != nil {
+				em := decInner.GetEditedMessage().GetMessage()
+				if innerPM := em.GetProtocolMessage(); innerPM != nil && innerPM.GetEditedMessage() != nil {
+					decInner, _ = unwrapMessage(innerPM.GetEditedMessage())
+				} else {
+					decInner, _ = unwrapMessage(em)
+				}
+			}
+			editDetails := extractMessageDetails(decInner)
+			if strings.TrimSpace(editDetails.text) != "" || strings.TrimSpace(editDetails.caption) != "" {
+				log.Printf("[ANTI-EDIT] Secret encrypted edit decrypted successfully (id=%s)", editedID)
+				m.processResolvedMessageEdit(cfg, v, editedID, editDetails.text, editDetails.caption, editDetails.msgType, now)
+				return
+			}
+			log.Printf("WARN: [ANTI-EDIT] Secret encrypted edit decrypted but text/caption empty (id=%s)", editedID)
+		} else if err != nil {
+			errStr := err.Error()
+			log.Printf("WARN: [ANTI-EDIT] DecryptSecretEncryptedMessage failed (id=%s, chat=%s): %s", editedID, v.Info.Chat, errStr)
+			m.broadcastSecretEncryptedUnavailable(v, editedID, isGroup, isStatus, now, errStr)
+			return
+		}
+	}
+
+	m.broadcastSecretEncryptedUnavailable(v, editedID, isGroup, isStatus, now, "message secret tidak tersedia pada sesi tertaut")
+}
+
+func (m *Manager) broadcastSecretEncryptedUnavailable(v *events.Message, editedID string, isGroup, isStatus bool, now int64, failReason string) {
 	cm, found := m.getCachedMessage(editedID)
 	sourceLabel := cm.SourceLabel
 	if sourceLabel == "" {
@@ -2321,6 +2664,10 @@ func (m *Manager) handleSecretEncryptedEdit(cfg BotConfig, v *events.Message, se
 	if prev == "" {
 		prev = strings.TrimSpace(cm.Caption)
 	}
+	reasonText := strings.TrimSpace(failReason)
+	if reasonText == "" {
+		reasonText = "konten edit terenkripsi tidak dapat didekripsi pada sesi tertaut"
+	}
 	m.broadcast(OutgoingEvent{
 		Type:              "edit",
 		MessageID:         editedID,
@@ -2332,9 +2679,11 @@ func (m *Manager) handleSecretEncryptedEdit(cfg BotConfig, v *events.Message, se
 		Text:              prev,
 		PreviousText:      prev,
 		OriginalText:      cm.OriginalText,
-		QuotedText:        "(konten edit terenkripsi oleh WhatsApp pada sesi tertaut)",
-		NewText:           "(konten edit terenkripsi oleh WhatsApp pada sesi tertaut)",
+		QuotedText:        "(konten edit terenkripsi tidak dapat didekripsi: " + reasonText + ")",
+		NewText:           "(konten edit terenkripsi tidak dapat didekripsi: " + reasonText + ")",
 		ProcessingStatus:  "ENCRYPTED_UNAVAILABLE",
+		FailureReason:     reasonText,
+		Reason:            reasonText,
 		IsGroup:           isGroup,
 		IsStatus:          isStatus,
 		IsFromMe:          false,
@@ -2343,7 +2692,7 @@ func (m *Manager) handleSecretEncryptedEdit(cfg BotConfig, v *events.Message, se
 		Timestamp:         now,
 	})
 	if found {
-		log.Printf("[ANTI-EDIT] Original message found for encrypted edit notice (id=%s)", editedID)
+		log.Printf("[ANTI-EDIT] Original message found for undecrypted edit notice (id=%s, reason=%s)", editedID, reasonText)
 	}
 }
 
@@ -2377,7 +2726,10 @@ func (m *Manager) downloadAndCache(dl whatsmeow.DownloadableMessage, mimeType, f
 
 	id := randomID(16)
 	ext := extFromMime(mimeType)
-	path := filepath.Join(m.cacheDir, id+ext)
+	path, err := SafeCachePath(m.cacheDir, id+ext)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("path cache tidak aman: %w", err)
+	}
 	tmpPath := path + ".tmp"
 	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
 		_ = os.Remove(tmpPath)

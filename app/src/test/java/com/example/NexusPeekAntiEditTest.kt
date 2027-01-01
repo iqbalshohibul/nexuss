@@ -248,6 +248,20 @@ class NexusPeekAntiEditTest {
         val revs = repo.getRevisionsForMessage("NO_ORIG_1")
         assertEquals(1, revs.size)
         assertEquals("ORIGINAL_UNAVAILABLE", revs.first().processingStatus)
+
+        val encFail = antiDelete.handleEditEvent(
+            IncomingWaEvent(
+                type = "edit",
+                messageId = "ENC_FAIL_1",
+                chatJid = "628444@s.whatsapp.net",
+                senderName = "Andi",
+                newText = "(konten edit terenkripsi)",
+                processingStatus = "ENCRYPTED_UNAVAILABLE",
+                failureReason = "missing message secret"
+            )
+        )
+        assertTrue(encFail.contains("missing message secret"))
+        assertTrue(repo.getRevisionsForMessage("ENC_FAIL_1").isEmpty())
     }
 
     @Test
@@ -418,5 +432,92 @@ class NexusPeekAntiEditTest {
         }
         helper.close()
         context.deleteDatabase(dbName)
+    }
+
+    @Test
+    fun aljinParityCommands_coverDestBothAliasesGhostEditLoggingAndQuickReplies() = runTest {
+        val consoleEvent = IncomingWaEvent(type = "message", chatJid = "local_console", senderJid = "owner")
+
+        // .peek dest both / same / owner
+        val destBoth = router.routeCommand(consoleEvent, ".peek dest both")
+        assertTrue(destBoth.success)
+        assertEquals("both", repo.getSettings().viewOnceTargetJid)
+        val destSame = router.routeCommand(consoleEvent, ".peek dest same")
+        assertTrue(destSame.success)
+        assertEquals("chat", repo.getSettings().viewOnceTargetJid)
+        val destOwner = router.routeCommand(consoleEvent, ".peek dest owner")
+        assertTrue(destOwner.success)
+        assertEquals("", repo.getSettings().viewOnceTargetJid)
+
+        // .vv & .viewonce aliases route to peek
+        val vvStatus = router.routeCommand(consoleEvent, ".vv status")
+        assertTrue(vvStatus.success)
+        assertTrue(vvStatus.replyText.contains("[PEEK]"))
+        val voHelp = router.routeCommand(consoleEvent, ".viewonce help")
+        assertTrue(voHelp.success)
+        assertTrue(voHelp.replyText.contains("dest owner|same|both"))
+
+        // .ghost on|off & .ghost edit on|off
+        val ghostOff = router.routeCommand(consoleEvent, ".ghost off")
+        assertTrue(ghostOff.success)
+        assertFalse(repo.getSettings().antiDeleteEnabled)
+        val ghostEditOff = router.routeCommand(consoleEvent, ".ghost edit off")
+        assertTrue(ghostEditOff.success)
+        assertFalse(repo.getSettings().antiEditEnabled)
+        val ghostEditOn = router.routeCommand(consoleEvent, ".ghost edit on")
+        assertTrue(ghostEditOn.success)
+        assertTrue(repo.getSettings().antiEditEnabled)
+        val ghostOn = router.routeCommand(consoleEvent, ".ghost on")
+        assertTrue(ghostOn.success)
+        assertTrue(repo.getSettings().antiDeleteEnabled)
+
+        // .logging on|off|only|ignore|clear
+        val logOnly = router.routeCommand(consoleEvent, ".logging only 120363001@g.us")
+        assertTrue(logOnly.success)
+        assertTrue(repo.antiDeleteFiltersFlow.first().any { it.jid == "120363001@g.us" && it.filterMode == "ALLOW" })
+        val logIgnore = router.routeCommand(consoleEvent, ".logging ignore 120363002@g.us")
+        assertTrue(logIgnore.success)
+        assertTrue(repo.antiDeleteFiltersFlow.first().any { it.jid == "120363002@g.us" && it.filterMode == "IGNORE" })
+        val logStatus = router.routeCommand(consoleEvent, ".logging")
+        assertTrue(logStatus.success)
+        assertTrue(logStatus.replyText.contains("ONLY"))
+        val logClear = router.routeCommand(consoleEvent, ".logging clear")
+        assertTrue(logClear.success)
+        assertTrue(repo.antiDeleteFiltersFlow.first().isEmpty())
+        val logOff = router.routeCommand(consoleEvent, ".logging off")
+        assertTrue(logOff.success)
+        assertFalse(repo.getSettings().antiDeleteEnabled)
+        val logOn = router.routeCommand(consoleEvent, ".logging on")
+        assertTrue(logOn.success)
+        assertTrue(repo.getSettings().antiDeleteEnabled)
+
+        // Contextual quick-reply shortcuts
+        val ghostReply = router.handleIncomingEvent(
+            IncomingWaEvent(
+                type = "message",
+                messageId = "QR_1",
+                chatJid = "628111@s.whatsapp.net",
+                senderJid = "owner",
+                text = "edit off",
+                quotedText = "Ghost Status: Anti-Delete ON | Anti-Edit ON"
+            )
+        )
+        assertNotNull(ghostReply)
+        assertTrue(ghostReply!!.success)
+        assertFalse(repo.getSettings().antiEditEnabled)
+
+        val peekReply = router.handleIncomingEvent(
+            IncomingWaEvent(
+                type = "message",
+                messageId = "QR_2",
+                chatJid = "628111@s.whatsapp.net",
+                senderJid = "owner",
+                text = "dest both",
+                quotedText = "*PEEK / VIEWONCE STATUS*\nAuto-Peek: ON"
+            )
+        )
+        assertNotNull(peekReply)
+        assertTrue(peekReply!!.success)
+        assertEquals("both", repo.getSettings().viewOnceTargetJid)
     }
 }

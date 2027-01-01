@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"go.mau.fi/whatsmeow/types"
 )
 
 func newTestManager(t *testing.T) (*Manager, string) {
@@ -30,6 +32,8 @@ func newTestManager(t *testing.T) (*Manager, string) {
 		mediaCache:     make(map[string]cachedMedia, 16),
 		groupNames:     make(map[string]string),
 		forwardedVOIds: make(map[string]time.Time),
+		quotedVOIds:    make(map[string]time.Time),
+		lidToPN:        make(map[string]string),
 		pendingVO:      make(map[string]bool),
 		requestedVOIds: make(map[string]time.Time),
 	}
@@ -297,3 +301,59 @@ func TestPeekQueriesAndMediaValidation(t *testing.T) {
 		t.Fatalf("expected 0 results for missing id, got %d (err=%v)", len(notFound), err)
 	}
 }
+
+func TestSafeCachePath_RejectsTraversal(t *testing.T) {
+	base := t.TempDir()
+	okPath, err := SafeCachePath(base, "abcdef1234.jpg")
+	if err != nil {
+		t.Fatalf("expected valid path, got err=%v", err)
+	}
+	if filepath.Dir(okPath) != filepath.Clean(base) {
+		t.Fatalf("expected path inside base dir, got %s (base %s)", okPath, base)
+	}
+
+	badInputs := []string{
+		"",
+		".",
+		"..",
+		"../secret.jpg",
+		"sub/file.jpg",
+		`sub\file.jpg`,
+		"/etc/passwd",
+	}
+	for _, bad := range badInputs {
+		if _, err := SafeCachePath(base, bad); err == nil {
+			t.Fatalf("expected SafeCachePath to reject %q", bad)
+		}
+	}
+}
+
+func TestResolveViewOnceDests_AndQuotedDedup(t *testing.T) {
+	m, _ := newTestManager(t)
+	origin := types.NewJID("6287777777", types.DefaultUserServer)
+
+	cfg := DefaultBotConfig()
+	cfg.ViewOnceTargetJid = "owner"
+	if got := m.resolveViewOnceDests(cfg, origin); len(got) != 1 || got[0] != "self" {
+		t.Fatalf("owner dest mismatch: %+v", got)
+	}
+
+	cfg.ViewOnceTargetJid = "same"
+	if got := m.resolveViewOnceDests(cfg, origin); len(got) != 1 || got[0] != origin.String() {
+		t.Fatalf("same dest mismatch: %+v", got)
+	}
+
+	cfg.ViewOnceTargetJid = "both"
+	both := m.resolveViewOnceDests(cfg, origin)
+	if len(both) != 2 || both[0] != "self" || both[1] != origin.String() {
+		t.Fatalf("both dest mismatch: %+v", both)
+	}
+
+	if !m.markQuotedVODedup("STANZA_1") {
+		t.Fatalf("expected first markQuotedVODedup to return true")
+	}
+	if m.markQuotedVODedup("STANZA_1") {
+		t.Fatalf("expected duplicate markQuotedVODedup to return false")
+	}
+}
+

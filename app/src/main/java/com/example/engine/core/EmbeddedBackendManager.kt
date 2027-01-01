@@ -238,15 +238,17 @@ class EmbeddedBackendManager(
         }
     }
 
+    private val ansiRegex = Regex("\\u001B\\[[;\\d]*m")
+
     private suspend fun pipeStream(stream: java.io.InputStream, isStderr: Boolean) {
         try {
             BufferedReader(InputStreamReader(stream)).use { reader ->
                 while (currentCoroutineContext().isActive) {
                     val line = reader.readLine() ?: break
-                    val trimmed = line.trim()
-                    if (trimmed.isEmpty()) continue
-                    val level = classifyLogLevel(trimmed, isStderr)
-                    repo.log(level, "BACKEND", trimmed)
+                    val cleaned = ansiRegex.replace(line, "").trim()
+                    if (cleaned.isEmpty()) continue
+                    val level = classifyLogLevel(cleaned, isStderr)
+                    repo.log(level, "BACKEND", cleaned)
                 }
             }
         } catch (_: Exception) {
@@ -257,8 +259,9 @@ class EmbeddedBackendManager(
     private fun classifyLogLevel(line: String, isStderr: Boolean): String {
         val upper = line.uppercase()
         return when {
-            upper.contains("FATAL") || upper.contains("PANIC") || upper.contains("ERROR") -> "ERROR"
-            upper.contains("WARN") -> "WARN"
+            upper.contains("FATAL") || upper.contains("PANIC") || upper.contains(" ERROR]") || upper.startsWith("ERROR:") -> "ERROR"
+            upper.contains(" WARN]") || upper.startsWith("WARN:") || upper.contains("WARN") -> "WARN"
+            upper.contains("ERROR") -> "ERROR"
             isStderr && upper.contains("FAIL") -> "ERROR"
             else -> "INFO"
         }

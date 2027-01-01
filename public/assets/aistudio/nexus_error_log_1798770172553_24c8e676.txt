@@ -1,0 +1,25 @@
+=== NEXUS WHATSAPP BOT DIAGNOSTIC LOG ===
+Generated: 2027-01-01 09:22:56 WIB
+Filter: ERROR & WARN
+Device: Xiaomi 23122PCD1G (Android 13 / SDK 33)
+Heap APK: 512 MB (largeHeap ON) • RAM HP: 11279 MB • CPU: 8 core • Go GOMEMLIMIT: 512 MiB
+WA Status: Connected
+Self JID: 6285***67@s.whatsapp.net
+Embedded Backend: RUNNING (restarts=0)
+RAM App: 31/512 MB | CPU: 0,0% | Cache: 1380 KB
+App Check: FIREBASE BELUM AKTIF (app/google-services.json tidak ditemukan di APK)
+Gemini Key Tersimpan: TIDAK
+Total Entry Log: 7
+-----------------------------------------
+
+[2027-01-01 09:22:17 WIB] [WARN] [AntiEdit] [ANTI-EDIT] Edit terenkripsi tanpa plaintext (id=ACE05685B0508B17CC01B11C61132C98, sumber=Chat Pribadi).
+[2027-01-01 09:17:34 WIB] [WARN] [AntiEdit] [ANTI-EDIT] Edit terenkripsi tanpa plaintext (id=AC2AEBE24FC85AB58B04D00CC8A3B9D5, sumber=Chat Pribadi).
+[2027-01-01 09:16:28 WIB] [ERROR] [AiEngine] Permintaan AI gagal [FIREBASE_AI/gemini-3.5-flash-lite]: Firebase belum aktif di APK ini (file app/google-services.json tidak ikut ter-bundle saat build GitHub Actions).
+
+Solusi cepat:
+1) Masukkan Gemini API Key pribadi di kolom "Fallback Gemini API Key" di bawah (otomatis memakai gemini-3.5-flash-lite), ATAU
+2) Pastikan app/google-services.json ada di repo GitHub lalu rebuild APK.
+[2027-01-01 09:14:58 WIB] [WARN] [BACKEND] 2027/01/01 02:14:58 WARN: UndecryptableMessage (id=AC70BBCB3D767849485CB0596D28AB70, unavail=true, type=view_once, fail=, chat=1348***75@lid, sender=1348***75@lid, isFromMe=false)
+[2027-01-01 09:14:58 WIB] [WARN] [BACKEND] 02:14:58.279[33m [WA-Client WARN] Unavailable message AC70BBCB3D767849485CB0596D28AB70 from 1348***75@lid (type: "view_once")[0m
+[2027-01-01 09:14:21 WIB] [WARN] [BACKEND] 02:14:21.375[33m [WA-DB WARN] 12 duplicate contacts found in PutAllContactNames[0m
+[2027-01-01 09:14:10 WIB] [ERROR] [BACKEND] 02:14:10.818[33m [WA-Client/Socket WARN] Error sending close to websocket: failed to close WebSocket: failed to read frame header: EOF[0m

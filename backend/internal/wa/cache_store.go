@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -503,6 +504,30 @@ func ValidateMediaFile(path string, expectedSize int64) (int64, error) {
 		return st.Size(), fmt.Errorf("media file looks truncated (got %d, expected ~%d)", st.Size(), expectedSize)
 	}
 	return st.Size(), nil
+}
+
+// SafeCachePath resolves fileName strictly inside cacheDir and rejects path traversal attempts.
+func SafeCachePath(cacheDir, fileName string) (string, error) {
+	cleanName := strings.TrimSpace(fileName)
+	if cleanName == "" || cleanName == "." || cleanName == ".." {
+		return "", fmt.Errorf("nama file cache tidak valid")
+	}
+	if strings.ContainsAny(cleanName, `/\`) || filepath.Base(cleanName) != cleanName {
+		return "", fmt.Errorf("nama file cache mengandung path separator")
+	}
+	absBase, err := filepath.Abs(filepath.Clean(cacheDir))
+	if err != nil {
+		return "", fmt.Errorf("gagal resolve direktori cache: %w", err)
+	}
+	absTarget, err := filepath.Abs(filepath.Join(absBase, cleanName))
+	if err != nil {
+		return "", fmt.Errorf("gagal resolve path file cache: %w", err)
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("akses file di luar direktori cache ditolak")
+	}
+	return absTarget, nil
 }
 
 // GetRevisionsForMessage returns all stored revisions for messageID ordered from oldest to newest.

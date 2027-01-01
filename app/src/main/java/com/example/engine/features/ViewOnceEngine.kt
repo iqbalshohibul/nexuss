@@ -98,7 +98,10 @@ class ViewOnceEngine(
             else -> "UNAVAILABLE"
         }
         val targetDisplay = when {
-            settings.viewOnceTargetJid.equals("chat", ignoreCase = true) -> "Chat Asal (${event.chatJid})"
+            settings.viewOnceTargetJid.equals("both", ignoreCase = true) ->
+                "Owner DM & Chat Asal (${event.chatJid})"
+            settings.viewOnceTargetJid.equals("chat", ignoreCase = true) ||
+                settings.viewOnceTargetJid.equals("same", ignoreCase = true) -> "Chat Asal (${event.chatJid})"
             settings.viewOnceTargetJid.isBlank() || settings.viewOnceTargetJid.equals("owner", ignoreCase = true) ->
                 backend.resolveSelfJid().ifBlank { "WA Tertaut (self)" }
             else -> settings.viewOnceTargetJid
@@ -157,29 +160,30 @@ class ViewOnceEngine(
         )
 
         if (existing == null && !event.alreadyForwarded && settings.autoPeekViewOnce && settings.viewOnceNotify) {
-            val target = when {
-                settings.viewOnceTargetJid.equals("chat", ignoreCase = true) && event.chatJid.isNotBlank() -> event.chatJid
-                settings.viewOnceTargetJid.isBlank() || settings.viewOnceTargetJid.equals("owner", ignoreCase = true) ->
-                    backend.resolveSelfJid().ifBlank { "self" }
-                else -> settings.viewOnceTargetJid
-            }
+            val targets = resolveTargets(settings.viewOnceTargetJid, event.chatJid)
             if (localSavedPath != null) {
                 val file = File(localSavedPath)
                 if (file.exists() && file.length() > 0L) {
-                    val sent = backend.sendMediaFile(
-                        chatJid = target,
-                        file = file,
-                        mimeType = resolvedMime,
-                        caption = "[VIEWONCE]\nSumber: $sourceLabel\nPengirim: $rawSender\nTipe: ${event.messageType}\nWaktu: $wibTime",
-                        fileName = file.name
-                    )
-                    if (sent.ok) return note
+                    var anySent = false
+                    for (target in targets) {
+                        val sent = backend.sendMediaFile(
+                            chatJid = target,
+                            file = file,
+                            mimeType = resolvedMime,
+                            caption = "[VIEWONCE]\nSumber: $sourceLabel\nPengirim: $rawSender\nTipe: ${event.messageType}\nWaktu: $wibTime",
+                            fileName = file.name
+                        )
+                        if (sent.ok) anySent = true
+                    }
+                    if (anySent) return note
                 }
             }
-            backend.sendTextMessage(
-                target,
-                "[VIEWONCE]\nSumber: $sourceLabel\nPengirim: $rawSender\nTipe: ${event.messageType}\nWaktu: $wibTime\nStatus: $status\n$note"
-            )
+            for (target in targets) {
+                backend.sendTextMessage(
+                    target,
+                    "[VIEWONCE]\nSumber: $sourceLabel\nPengirim: $rawSender\nTipe: ${event.messageType}\nWaktu: $wibTime\nStatus: $status\n$note"
+                )
+            }
         }
         return note
     }
@@ -246,6 +250,26 @@ class ViewOnceEngine(
             if (f.delete()) {
                 total -= sz
             }
+        }
+    }
+
+    private fun resolveTargets(configuredTarget: String, originChatJid: String): List<String> {
+        val self = backend.resolveSelfJid().ifBlank { "self" }
+        val normalized = configuredTarget.trim()
+        return when {
+            normalized.equals("both", ignoreCase = true) -> {
+                val list = mutableListOf(self)
+                val sameAsSelf = originChatJid.isBlank() ||
+                    originChatJid == self ||
+                    (self.substringBefore("@").isNotBlank() && self.substringBefore("@") == originChatJid.substringBefore("@"))
+                if (!sameAsSelf) list.add(originChatJid)
+                list
+            }
+            normalized.equals("chat", ignoreCase = true) || normalized.equals("same", ignoreCase = true) ->
+                listOf(originChatJid.ifBlank { self })
+            normalized.isBlank() || normalized.equals("owner", ignoreCase = true) ->
+                listOf(self)
+            else -> listOf(normalized)
         }
     }
 
